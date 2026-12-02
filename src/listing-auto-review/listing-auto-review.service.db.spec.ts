@@ -23,7 +23,10 @@ import {
   AutoReviewOutcome,
   ListingAutoReviewEntity,
 } from './entities/listing-auto-review.entity';
-import { ListingAutoReviewService } from './listing-auto-review.service';
+import {
+  ListingAutoReviewService,
+  MAX_ATTEMPTS,
+} from './listing-auto-review.service';
 import { ReviewDecision, ReviewInput, ReviewVerdict } from './listing-reviewer';
 import { ReviewImageLoader } from './review-image-loader';
 
@@ -89,6 +92,17 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       [item.id],
     );
     return item.id;
+  };
+
+  /** The service with its in-memory queue replaced by a recorder. */
+  const sweeper = (settings: Partial<SettingValues> = {}) => {
+    const subject = service(settings);
+    const enqueue = jest
+      .spyOn(subject as unknown as { enqueue: () => boolean }, 'enqueue')
+      .mockReturnValue(true);
+    const queued = () =>
+      enqueue.mock.calls.map(([id]: unknown[]) => id as string).sort();
+    return { subject, queued };
   };
 
   const reviewRow = (itemId: string) =>
@@ -260,8 +274,11 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       await listing({ moderation_status: ModerationStatus.VISIBLE });
       await listing({ is_deleted: true });
 
-      await service().sweep();
+      const { subject, queued } = sweeper();
+      await subject.sweep();
 
+      // Queued in the same sweep, not left for the next one.
+      expect(queued()).toEqual([posted.id]);
       const rows = await ds.getRepository(ListingAutoReviewEntity).find();
       expect(rows).toEqual([
         expect.objectContaining({
@@ -289,15 +306,81 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       );
       const justQueued = await queuedListing();
 
-      const subject = service();
-      const enqueue = jest
-        .spyOn(subject as unknown as { enqueue: () => boolean }, 'enqueue')
-        .mockReturnValue(true);
+      const { subject, queued } = sweeper();
       await subject.sweep();
 
-      const queued = enqueue.mock.calls.map(([id]: unknown[]) => id);
-      expect(queued.sort()).toEqual([dropped, staleClaim].sort());
-      expect(queued).not.toContain(justQueued);
+      expect(queued()).toEqual([dropped, staleClaim].sort());
+      expect(queued()).not.toContain(justQueued);
+    });
+  });
+
+  describe('giving up and lost notices', () => {
+    it(`claims a review at most ${MAX_ATTEMPTS} times`, async () => {
+      const itemId = await queuedListing();
+      await ds.query(
+        `UPDATE listing_auto_reviews SET attempts = $2 WHERE item_id = $1`,
+        [itemId, MAX_ATTEMPTS],
+      );
+
+      expect(await service().review(itemId)).toBeNull();
+      expect(review).not.toHaveBeenCalled();
+    });
+
+    it('counts each claim', async () => {
+      const itemId = await queuedListing();
+      await service().review(itemId);
+
+      expect((await reviewRow(itemId)).attempts).toBe(1);
+    });
+
+    it('gives up on a review that keeps dying, and tells staff once', async () => {
+      const exhausted = (await listing()).id;
+      const retryable = (await listing()).id;
+      await ds.query(
+        `INSERT INTO listing_auto_reviews (item_id, outcome, claimed_at, attempts, created_at) VALUES
+           ($1, 'pending', now() - interval '1 hour', $3, now() - interval '2 hours'),
+           ($2, 'pending', now() - interval '1 hour', 1, now() - interval '2 hours')`,
+        [exhausted, retryable, MAX_ATTEMPTS],
+      );
+
+      const { subject, queued } = sweeper();
+      await subject.sweep();
+      await subject.sweep();
+
+      expect(await reviewRow(exhausted)).toMatchObject({
+        outcome: AutoReviewOutcome.FAILED,
+        staff_notified: true,
+      });
+      expect(queued()).toEqual([retryable, retryable]);
+      expect(toAllStaff).toHaveBeenCalledTimes(1);
+      expect(toAllStaff).toHaveBeenCalledWith(
+        expect.objectContaining({ link: `/listings/${exhausted}` }),
+        userId,
+      );
+    });
+
+    it('sends a notice lost between saving an outcome and sending it', async () => {
+      const lost = (await listing()).id;
+      const resolved = (
+        await listing({
+          moderation_status: ModerationStatus.VISIBLE,
+          moderation_reason: null,
+        })
+      ).id;
+      await ds.query(
+        `INSERT INTO listing_auto_reviews (item_id, outcome, staff_notified) VALUES
+           ($1, 'escalated', false), ($2, 'failed', false)`,
+        [lost, resolved],
+      );
+
+      await sweeper().subject.sweep();
+
+      expect(toAllStaff).toHaveBeenCalledTimes(1);
+      expect(toAllStaff).toHaveBeenCalledWith(
+        expect.objectContaining({ link: `/listings/${lost}` }),
+        userId,
+      );
+      expect((await reviewRow(lost)).staff_notified).toBe(true);
     });
   });
 

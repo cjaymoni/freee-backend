@@ -6,10 +6,8 @@ import {
   ReviewInput,
   ReviewVerdict,
 } from './listing-reviewer';
-
 import { DEFAULT_GEMINI_MODEL, GEMINI_MODEL_PATTERN } from './gemini.constants';
 
-export { DEFAULT_GEMINI_MODEL };
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 const REQUEST_TIMEOUT_MS = 30_000;
 /** Stands for "no category fits" in the enum the model picks from. */

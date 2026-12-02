@@ -33,6 +33,14 @@ export enum AutoReviewOutcome {
  */
 @Entity('listing_auto_reviews')
 @Index('UQ_LISTING_AUTO_REVIEWS_ITEM', ['item_id'], { unique: true })
+// The sweep's two scans, run every five minutes on every instance: reviews
+// still needing a worker, and finished ones staff were not told about.
+@Index('IDX_LISTING_AUTO_REVIEWS_UNFINISHED', ['created_at'], {
+  where: `outcome IN ('queued', 'pending')`,
+})
+@Index('IDX_LISTING_AUTO_REVIEWS_UNANNOUNCED', ['item_id'], {
+  where: `staff_notified = false AND outcome IN ('escalated', 'failed')`,
+})
 export class ListingAutoReviewEntity {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -98,6 +106,10 @@ export class ListingAutoReviewEntity {
    */
   @Column({ type: 'boolean', default: false })
   staff_notified: boolean;
+
+  /** Claims made so far; the review is given up on at MAX_ATTEMPTS. */
+  @Column({ type: 'int', default: 0 })
+  attempts: number;
 
   /** When a worker took it; null while queued. */
   @Column({ type: 'timestamp', nullable: true })

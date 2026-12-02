@@ -682,8 +682,8 @@ export class ItemService {
    * off, in which case they go live at once. With `listings.auto_review` on,
    * an AI review looks first and staff hear only about what it leaves them.
    * `moderation` replaces either with another reason, as the Founding Freer
-   * flow does. Whichever applies
-   * is set before the first save, so a held listing is never briefly public.
+   * flow does. Whichever applies is set before the first save, so a held
+   * listing is never briefly public.
    */
   async create(
     userId: string,

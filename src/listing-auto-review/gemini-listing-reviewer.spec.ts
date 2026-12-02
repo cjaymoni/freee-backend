@@ -1,10 +1,10 @@
 import { ConfigService } from '@nestjs/config';
 import {
   buildRequest,
-  DEFAULT_GEMINI_MODEL,
   GeminiListingReviewer,
   parseResponse,
 } from './gemini-listing-reviewer';
+import { DEFAULT_GEMINI_MODEL } from './gemini.constants';
 import { ReviewDecision, ReviewInput } from './listing-reviewer';
 
 const input: ReviewInput = {

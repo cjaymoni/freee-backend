@@ -43,11 +43,18 @@ const STALE_CLAIM_MINUTES = 15;
 const SWEEP_MIN_AGE_MINUTES = 2;
 /** How far back the sweep looks for held listings nobody handed over. */
 const SWEEP_LOOKBACK_HOURS = 24;
-/** Unfinished reviews handed back to moderators per sweep while switched off. */
+/** Rows the sweep handles per pass when releasing or announcing. */
 const RELEASE_BATCH = 200;
+/**
+ * Claims a review may use before it is given up on. A listing that crashes
+ * the review every time would otherwise be retried, and sent to the model,
+ * every STALE_CLAIM_MINUTES for ever.
+ */
+export const MAX_ATTEMPTS = 3;
 
 const SKIPPED_CHANGED_FIRST = 'A moderator or the owner changed it first';
 const FAILED_SWITCHED_OFF = 'Automatic review was switched off before it ran';
+const FAILED_GAVE_UP = `Gave up after ${MAX_ATTEMPTS} attempts that did not finish`;
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
@@ -143,36 +150,98 @@ export class ListingAutoReviewService {
     }
     if (!this.enqueue(item.id, START_DELAY_MS)) {
       // The row stays queued for the sweep; until then moderators have it.
-      await this.notifyStaff([item]);
+      try {
+        await this.notifyStaff([item]);
+      } catch (error) {
+        // Still true: the row is queued with staff_notified false, so the
+        // review's own outcome, or the sweep, announces it later.
+        this.logger.error(
+          `Could not tell staff about queued listing ${item.id}; the sweep will`,
+          error instanceof Error ? error.stack : String(error),
+        );
+      }
     }
     return true;
   }
 
   /**
-   * Every five minutes. While switched on, takes up held listings nobody
-   * handed over (posted while it was off) and queued ones a restart dropped.
-   * While switched off, hands every unfinished review back to moderators,
-   * telling staff about any listing they have not heard of.
+   * Every five minutes. While switched on: takes up held listings nobody
+   * handed over (posted while it was off), gives up on reviews that keep
+   * dying, and queues the ones a restart dropped. While switched off: hands
+   * every unfinished review back to moderators. Either way it then tells
+   * staff about any listing left for them that they have not heard of,
+   * which also covers a process that died between saving an outcome and
+   * sending its notice.
    */
   @Cron(CronExpression.EVERY_5_MINUTES)
   async sweep(): Promise<void> {
-    if (!this.isActive()) {
+    if (this.isActive()) {
+      const adopted = await this.adoptUntracked();
+      await this.giveUpOnStuck();
+      const dropped = await this.droppedReviews();
+      for (const id of [...adopted, ...dropped]) this.enqueue(id, 0);
+    } else {
       await this.releaseUnfinished();
-      return;
     }
-    await this.adoptUntracked();
+    await this.announceUnannounced();
+  }
+
+  /** Queued or stale reviews with attempts left, oldest first. */
+  private async droppedReviews(): Promise<string[]> {
     const rows = await this.dataSource
       .getRepository(ListingAutoReviewEntity)
       .createQueryBuilder('r')
       .select('r.item_id', 'item_id')
       .where(unfinishedSql('r.'), UNFINISHED_PARAMS)
+      .andWhere('r.attempts < :maxAttempts', { maxAttempts: MAX_ATTEMPTS })
       .andWhere('r.created_at < now() - make_interval(mins => :minAge)', {
         minAge: SWEEP_MIN_AGE_MINUTES,
       })
       .orderBy('r.created_at', 'ASC')
       .limit(MAX_QUEUED)
       .getRawMany<{ item_id: string }>();
-    for (const { item_id } of rows) this.enqueue(item_id, 0);
+    return rows.map((r) => r.item_id);
+  }
+
+  /** Closes stale claims that have used every attempt, as FAILED. */
+  private async giveUpOnStuck(): Promise<void> {
+    await this.dataSource
+      .createQueryBuilder()
+      .update(ListingAutoReviewEntity)
+      .set({
+        outcome: AutoReviewOutcome.FAILED,
+        error: FAILED_GAVE_UP,
+        completed_at: new Date(),
+      })
+      .where(
+        `outcome = :pending AND attempts >= :maxAttempts AND claimed_at < now() - make_interval(mins => :stale)`,
+        { ...UNFINISHED_PARAMS, maxAttempts: MAX_ATTEMPTS },
+      )
+      .execute();
+  }
+
+  /**
+   * Tells staff about reviews that ended with the listing still in their
+   * queue - escalated or failed - when nobody has told them yet.
+   */
+  private async announceUnannounced(): Promise<void> {
+    const rows = await this.dataSource
+      .getRepository(ListingAutoReviewEntity)
+      .createQueryBuilder('r')
+      .innerJoin('r.item', 'i')
+      .select('r.item_id', 'id')
+      .addSelect('i.user_id', 'user_id')
+      .addSelect('i.title', 'title')
+      .addSelect('i.moderation_status', 'moderation_status')
+      .addSelect('i.moderation_reason', 'moderation_reason')
+      .where('r.staff_notified = false')
+      .andWhere('r.outcome IN (:...left)', {
+        left: [AutoReviewOutcome.ESCALATED, AutoReviewOutcome.FAILED],
+      })
+      .andWhere('i.is_deleted = false')
+      .limit(RELEASE_BATCH)
+      .getRawMany<ReviewableItem>();
+    await this.notifyStaff(rows.filter(isAwaitingReview));
   }
 
   /**
@@ -279,11 +348,15 @@ export class ListingAutoReviewService {
     const result = await this.dataSource
       .createQueryBuilder()
       .update(ListingAutoReviewEntity)
-      .set({ outcome: AutoReviewOutcome.PENDING, claimed_at: () => 'now()' })
-      .where(`item_id = :itemId AND ${unfinishedSql('')}`, {
-        itemId,
-        ...UNFINISHED_PARAMS,
+      .set({
+        outcome: AutoReviewOutcome.PENDING,
+        claimed_at: () => 'now()',
+        attempts: () => 'attempts + 1',
       })
+      .where(
+        `item_id = :itemId AND attempts < :maxAttempts AND ${unfinishedSql('')}`,
+        { itemId, maxAttempts: MAX_ATTEMPTS, ...UNFINISHED_PARAMS },
+      )
       .execute();
     return (result.affected ?? 0) > 0;
   }
@@ -292,7 +365,8 @@ export class ListingAutoReviewService {
    * Writes the model's result onto the listing and the review row together,
    * with the listing locked. A listing that has left the review queue since
    * the model started - approved, hidden, edited into another state - is
-   * left exactly as it is.
+   * left exactly as it is. So is one whose review staff switched off while
+   * the model was thinking: off means off, and it goes to moderators.
    */
   private async apply(
     item: ItemEntity,
@@ -305,6 +379,17 @@ export class ListingAutoReviewService {
         lock: { mode: 'pessimistic_write' },
       });
       const stillWaiting = current != null && isAwaitingReview(current);
+      if (stillWaiting && !this.isActive()) {
+        await manager.getRepository(ListingAutoReviewEntity).update(
+          { item_id: item.id },
+          {
+            outcome: AutoReviewOutcome.FAILED,
+            error: FAILED_SWITCHED_OFF,
+            completed_at: new Date(),
+          },
+        );
+        return { outcome: AutoReviewOutcome.FAILED, categorized: false };
+      }
       const categorized =
         stillWaiting && decision.assignCategoryId
           ? await this.assignCategory(
@@ -349,7 +434,10 @@ export class ListingAutoReviewService {
     await this.recordAudit(item.id, verdict, decision, result);
     if (result.outcome === AutoReviewOutcome.APPROVED) {
       void this.notifications.notify(item.user_id, listingApprovedNotice(item));
-    } else if (result.outcome === AutoReviewOutcome.ESCALATED) {
+    } else if (
+      result.outcome === AutoReviewOutcome.ESCALATED ||
+      result.outcome === AutoReviewOutcome.FAILED
+    ) {
       await this.notifyStaff([item]);
     }
     return result.outcome;
@@ -491,9 +579,11 @@ export class ListingAutoReviewService {
    * Queues held listings from the last day that were never handed over:
    * posted while the feature was off, or when the hand-off itself failed.
    * create() told staff about those already, so they start as notified.
+   *
+   * @returns the adopted listing ids, queued at once by the caller.
    */
-  private async adoptUntracked(): Promise<void> {
-    await this.dataSource.query(
+  private async adoptUntracked(): Promise<string[]> {
+    const rows: { item_id: string }[] = await this.dataSource.query(
       `INSERT INTO listing_auto_reviews (item_id, outcome, staff_notified)
        SELECT i.id, $1, true FROM items i
        WHERE i.moderation_status = $2 AND i.moderation_reason = $3
@@ -501,7 +591,8 @@ export class ListingAutoReviewService {
          AND i.created_at BETWEEN now() - make_interval(hours => $4)
                               AND now() - make_interval(mins => $5)
          AND NOT EXISTS (SELECT 1 FROM listing_auto_reviews r WHERE r.item_id = i.id)
-       ON CONFLICT (item_id) DO NOTHING`,
+       ON CONFLICT (item_id) DO NOTHING
+       RETURNING item_id`,
       [
         AutoReviewOutcome.QUEUED,
         ModerationStatus.HIDDEN,
@@ -510,6 +601,7 @@ export class ListingAutoReviewService {
         SWEEP_MIN_AGE_MINUTES,
       ],
     );
+    return rows.map((r) => r.item_id);
   }
 
   /**

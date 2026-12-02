@@ -107,7 +107,12 @@ function setup(
     published?: number;
     categorized?: number;
     alreadyNotified?: string[];
+    /** What the sweep's row scans return. */
     sweepRows?: Record<string, unknown>[];
+    /** What the sweep's scan for unannounced reviews returns. */
+    unannouncedRows?: Record<string, unknown>[];
+    /** Rows the adoption INSERT ... RETURNING hands back. */
+    adoptedIds?: string[];
   } = {},
 ) {
   const item = options.item === undefined ? heldListing() : options.item;
@@ -122,15 +127,24 @@ function setup(
       Promise.resolve(query.lock ? lockedItem : item),
     ),
   };
+  let sweepSql = '';
   const sweepQuery = {
     select: () => sweepQuery,
     addSelect: () => sweepQuery,
     innerJoin: () => sweepQuery,
-    where: () => sweepQuery,
+    where: (sql: string) => {
+      sweepSql = sql;
+      return sweepQuery;
+    },
     andWhere: () => sweepQuery,
     orderBy: () => sweepQuery,
     limit: () => sweepQuery,
-    getRawMany: () => Promise.resolve(options.sweepRows ?? []),
+    getRawMany: () =>
+      Promise.resolve(
+        sweepSql.includes('staff_notified')
+          ? (options.unannouncedRows ?? [])
+          : (options.sweepRows ?? []),
+      ),
   };
   const reviewRepo = {
     update: jest.fn((_: unknown, values: Record<string, unknown>) => {
@@ -199,7 +213,13 @@ function setup(
   };
   const dataSource = {
     ...manager,
-    query: jest.fn().mockResolvedValue([]),
+    query: jest.fn((sql: string) =>
+      Promise.resolve(
+        sql.includes('RETURNING item_id')
+          ? (options.adoptedIds ?? []).map((item_id) => ({ item_id }))
+          : [],
+      ),
+    ),
     transaction: (work: (m: typeof manager) => Promise<unknown>) =>
       work(manager),
   };
@@ -209,9 +229,14 @@ function setup(
       ? Promise.reject(options.verdict)
       : Promise.resolve(options.verdict ?? confidentApproval),
   );
+  let configured = options.configured ?? true;
   const reviewer: ListingReviewer = {
-    isConfigured: () => options.configured ?? true,
+    isConfigured: () => configured,
     review,
+  };
+  /** Plays staff removing the key, or switching the feature off, mid-review. */
+  const switchOff = () => {
+    configured = false;
   };
   const photos = options.photos ?? 1;
   const images = {
@@ -247,6 +272,7 @@ function setup(
 
   return {
     service,
+    switchOff,
     dataSource,
     review,
     images,
@@ -380,6 +406,25 @@ describe('ListingAutoReviewService.review', () => {
 
     expect(await t.service.review(ITEM_ID)).toBe(AutoReviewOutcome.SKIPPED);
     expect(t.itemWrites()).toEqual([]);
+  });
+
+  it('applies nothing when the feature is switched off while the model is thinking', async () => {
+    const t = setup();
+    t.review.mockImplementation(() => {
+      t.switchOff();
+      return Promise.resolve(confidentApproval);
+    });
+
+    expect(await t.service.review(ITEM_ID)).toBe(AutoReviewOutcome.FAILED);
+
+    expect(t.itemWrites()).toEqual([]);
+    expect(t.reviewUpdates[0]).toMatchObject({
+      outcome: AutoReviewOutcome.FAILED,
+      error: 'Automatic review was switched off before it ran',
+    });
+    expect(t.notifications.notify).not.toHaveBeenCalled();
+    expect(t.audit.log).not.toHaveBeenCalled();
+    expect(t.staffInbox.toAllStaff).toHaveBeenCalledTimes(1);
   });
 
   it('does not record a category it did not get to set', async () => {
@@ -535,6 +580,24 @@ describe('ListingAutoReviewService queue', () => {
     expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('queue full'));
   });
 
+  it('still answers true, and logs, when the queue-full notice cannot be saved', async () => {
+    const t = setup();
+    for (let n = 0; n < MAX_QUEUED; n++) {
+      await t.service.takeOver(listingNo(n));
+    }
+    jest
+      .spyOn(t.dataSource, 'createQueryBuilder')
+      .mockImplementationOnce(() => {
+        throw new Error('database is down');
+      });
+
+    await expect(t.service.takeOver(listingNo(MAX_QUEUED))).resolves.toBe(true);
+    expect(logError).toHaveBeenCalledWith(
+      expect.stringContaining(`item-${MAX_QUEUED}`),
+      expect.anything(),
+    );
+  });
+
   it(`keeps model calls ${MIN_CALL_INTERVAL_MS / 1000}s apart`, async () => {
     const t = setup();
     const calledAt: number[] = [];
@@ -563,7 +626,7 @@ describe('ListingAutoReviewService queue', () => {
     expect(t.claims()).toHaveLength(2);
   });
 
-  it('survives a database failure and can queue the listing again', async () => {
+  it('logs a database failure, lets nothing escape, and frees the listing to be queued again', async () => {
     const t = setup();
     const repo = t.dataSource.getRepository(ItemEntity) as {
       findOne: jest.Mock;
@@ -599,6 +662,42 @@ describe('ListingAutoReviewService.sweep', () => {
     );
     expect(t.review).toHaveBeenCalledTimes(1);
   });
+
+  it('queues adopted listings in the same sweep', async () => {
+    const t = setup({ adoptedIds: [ITEM_ID] });
+
+    await t.service.sweep();
+    await jest.runAllTimersAsync();
+
+    expect(t.review).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['switched on', {}],
+    ['switched off', { settings: { 'listings.auto_review': false } }],
+  ])(
+    'when %s, tells staff about finished reviews they never heard of',
+    async (_, options) => {
+      const t = setup({
+        ...options,
+        unannouncedRows: [
+          heldRow('item-lost-notice'),
+          {
+            ...heldRow('item-approved-since'),
+            moderation_status: ModerationStatus.VISIBLE,
+          },
+        ],
+      });
+
+      await t.service.sweep();
+
+      expect(t.staffInbox.toAllStaff).toHaveBeenCalledTimes(1);
+      expect(t.staffInbox.toAllStaff).toHaveBeenCalledWith(
+        expect.objectContaining({ link: '/listings/item-lost-notice' }),
+        OWNER_ID,
+      );
+    },
+  );
 
   it('when switched off, hands unfinished reviews back and tells staff once', async () => {
     const t = setup({

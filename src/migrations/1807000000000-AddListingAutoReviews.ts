@@ -1,8 +1,8 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
 /**
- * One row per listing the AI model has looked at, holding its verdict for
- * moderators. Purely additive: listings with no row behave exactly as before,
+ * One row per listing handed to the AI review, from hand-off to verdict,
+ * holding what moderators need to see. Purely additive: listings with no row behave exactly as before,
  * and the feature stays off until staff switch on `listings.auto_review`.
  */
 export class AddListingAutoReviews1807000000000 implements MigrationInterface {
@@ -31,6 +31,7 @@ export class AddListingAutoReviews1807000000000 implements MigrationInterface {
         "model" character varying(100),
         "error" text,
         "staff_notified" boolean NOT NULL DEFAULT false,
+        "attempts" integer NOT NULL DEFAULT 0,
         "claimed_at" TIMESTAMP,
         "completed_at" TIMESTAMP,
         "created_at" TIMESTAMP NOT NULL DEFAULT now(),
@@ -45,6 +46,18 @@ export class AddListingAutoReviews1807000000000 implements MigrationInterface {
     await queryRunner.query(`
       CREATE UNIQUE INDEX IF NOT EXISTS "UQ_LISTING_AUTO_REVIEWS_ITEM"
       ON "listing_auto_reviews" ("item_id")
+    `);
+    // The sweep runs every five minutes on every instance; these keep its
+    // two scans off the growing table's finished rows.
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_LISTING_AUTO_REVIEWS_UNFINISHED"
+      ON "listing_auto_reviews" ("created_at")
+      WHERE outcome IN ('queued', 'pending')
+    `);
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_LISTING_AUTO_REVIEWS_UNANNOUNCED"
+      ON "listing_auto_reviews" ("item_id")
+      WHERE staff_notified = false AND outcome IN ('escalated', 'failed')
     `);
   }
 
