@@ -43,6 +43,7 @@ import { LockNamespace, lockUser } from '../common/advisory-lock';
 import { withinLast } from '../common/within-last';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { LISTING_REVIEW_REASON, REVIEW_REASONS } from './listing-review';
+import { ListingAutoReviewService } from '../listing-auto-review/listing-auto-review.service';
 
 const EARTH_RADIUS_KM = 6371;
 
@@ -110,6 +111,7 @@ export class ItemService {
     private readonly staffInbox: StaffInboxService,
     private readonly settings: PlatformSettingsService,
     private readonly realtime: ChatRealtimeService,
+    private readonly autoReview: ListingAutoReviewService,
   ) {}
 
   /**
@@ -677,8 +679,10 @@ export class ItemService {
   /**
    * New listings start hidden, waiting for a moderator to approve them, and
    * staff are told - unless staff have switched `listings.hold_new_for_review`
-   * off, in which case they go live at once. `moderation` replaces either
-   * with another reason, as the Founding Freer flow does. Whichever applies
+   * off, in which case they go live at once. With `listings.auto_review` on,
+   * an AI review looks first and staff hear only about what it leaves them.
+   * `moderation` replaces either with another reason, as the Founding Freer
+   * flow does. Whichever applies
    * is set before the first save, so a held listing is never briefly public.
    */
   async create(
@@ -738,7 +742,12 @@ export class ItemService {
     if (latitude !== undefined && longitude !== undefined) {
       void this.locationNames.fill(saved.location_id);
     }
-    if (saved.moderation_status === ModerationStatus.HIDDEN) {
+    // When the AI review takes the listing, it tells staff itself if the
+    // listing turns out to need them, so a clear one never pings the inbox.
+    if (
+      saved.moderation_status === ModerationStatus.HIDDEN &&
+      !(await this.autoReview.takeOver(saved))
+    ) {
       void this.staffInbox.toAllStaff(
         listingAwaitingReviewEntry(saved.id, saved.title),
         userId,

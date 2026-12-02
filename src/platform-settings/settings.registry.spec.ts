@@ -78,6 +78,10 @@ const ELASTIC: SettingKey[] = [
   // How often a pending pickup confirmation is re-pushed: a nuisance-versus-
   // nudge trade-off, not a security bound.
   'requests.pickup_reminder_minutes',
+  // How sure the review model must be to act alone. A higher number only
+  // sends more listings to people; nothing is published that would not be
+  // after a moderator approved it.
+  'listings.auto_review_min_confidence',
 ];
 
 describe('settings registry', () => {

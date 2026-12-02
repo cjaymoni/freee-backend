@@ -1,3 +1,4 @@
+import { GEMINI_MODEL_PATTERN } from '../listing-auto-review/gemini.constants';
 import * as Joi from 'joi';
 import { APP_ENVS } from './app-env';
 
@@ -56,6 +57,11 @@ export const envValidationSchema = Joi.object({
   SMTP_PORT: Joi.number().default(587),
   SMTP_USER: Joi.string().required(),
   SMTP_PASS: Joi.string().required(),
+
+  // Automatic listing review (Gemini). Without a key the feature stays off
+  // and every listing goes to moderators.
+  GEMINI_API_KEY: Joi.string().allow('').optional(),
+  GEMINI_MODEL: Joi.string().pattern(GEMINI_MODEL_PATTERN).allow('').optional(),
 
   // Security
   MAX_LOGIN_ATTEMPTS: Joi.number().default(5),
