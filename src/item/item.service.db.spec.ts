@@ -26,6 +26,7 @@ import { NotificationService } from '../notification/notification.service';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { stubPlatformSettings } from '../platform-settings/testing/stub-platform-settings';
 import { StaffInboxService } from '../notification/staff-inbox.service';
+import { ListingAutoReviewService } from '../listing-auto-review/listing-auto-review.service';
 
 /**
  * GET /items against a real Postgres: paging over the images join, the
@@ -97,6 +98,10 @@ describeDb('ItemService.findAll on Postgres', () => {
         { provide: NotificationService, useValue: { notify: jest.fn() } },
         { provide: ChatRealtimeService, useValue: { emitToUsers: jest.fn() } },
         { provide: StaffInboxService, useValue: { toAllStaff: jest.fn() } },
+        {
+          provide: ListingAutoReviewService,
+          useValue: { takeOver: () => Promise.resolve(false) },
+        },
         {
           provide: LocationNamesService,
           useValue: { fill: jest.fn().mockResolvedValue(undefined) },

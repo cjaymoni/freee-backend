@@ -32,6 +32,7 @@ import { SearchService } from '../search/search.service';
 import { LocationNamesService } from '../locations/location-names.service';
 import { NotificationService } from '../notification/notification.service';
 import { StaffInboxService } from '../notification/staff-inbox.service';
+import { ListingAutoReviewService } from '../listing-auto-review/listing-auto-review.service';
 import { LISTING_REVIEW_REASON } from './listing-review';
 import { NotificationCategory } from '../notification/notification.types';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
@@ -333,6 +334,7 @@ describe('ItemService', () => {
   const mockNotifications = { notify: jest.fn().mockResolvedValue(undefined) };
   const mockRealtime = { emitToUsers: jest.fn() };
   const mockStaffInbox = { toAllStaff: jest.fn().mockResolvedValue(undefined) };
+  const mockAutoReview = { takeOver: jest.fn().mockResolvedValue(false) };
 
   const mockItemViewService = {
     recordUniqueView: jest
@@ -373,6 +375,7 @@ describe('ItemService', () => {
         { provide: NotificationService, useValue: mockNotifications },
         { provide: ChatRealtimeService, useValue: mockRealtime },
         { provide: StaffInboxService, useValue: mockStaffInbox },
+        { provide: ListingAutoReviewService, useValue: mockAutoReview },
         {
           provide: LocationNamesService,
           useValue: { fill: jest.fn().mockResolvedValue(undefined) },
@@ -446,6 +449,23 @@ describe('ItemService', () => {
         expect.objectContaining({ type: 'listing_awaiting_review' }),
         'user-1',
       );
+    });
+
+    it('leaves telling staff to the AI review when it takes the listing', async () => {
+      mockAutoReview.takeOver.mockResolvedValueOnce(true);
+      const createDto = plainToInstance(CreateItemDto, {
+        title: 'Bicycle',
+        condition: ItemCondition.GOOD,
+      });
+      await service.create('user-1', createDto);
+
+      expect(mockAutoReview.takeOver).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: 'item-1',
+          moderation_status: ModerationStatus.HIDDEN,
+        }),
+      );
+      expect(mockStaffInbox.toAllStaff).not.toHaveBeenCalled();
     });
 
     it('publishes a new listing at once when the review queue is off', async () => {

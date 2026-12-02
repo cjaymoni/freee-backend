@@ -142,6 +142,25 @@ export const SETTINGS = {
       'New listings stay hidden until a moderator approves them. Switch off and they go live the moment they are posted.',
     default: true,
   },
+  'listings.auto_review': {
+    group: 'listings',
+    type: 'boolean',
+    label: 'Review new listings automatically',
+    description:
+      'While new listings are held for review, an AI model checks each one first. It approves the clear ones, fills in a missing category when it is sure, and leaves everything else for a moderator with its notes. It never hides or removes anything. Needs GEMINI_API_KEY on the server; without it every listing goes to moderators as before.',
+    default: false,
+  },
+  'listings.auto_review_min_confidence': {
+    group: 'listings',
+    type: 'number',
+    label: 'Confidence needed to auto-approve',
+    description:
+      'How sure the model must be before it approves a listing or sets its category on its own. Higher sends more listings to moderators.',
+    default: 85,
+    min: 50,
+    max: 100,
+    unit: '%',
+  },
 
   'requests.max_active_per_user': {
     group: 'requests',

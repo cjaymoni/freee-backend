@@ -24,6 +24,22 @@ export class CloudinaryService {
   private readonly logger = new Logger(CloudinaryService.name);
 
   /**
+   * A delivery URL for a JPEG copy of an uploaded image, scaled down so
+   * neither side exceeds `maxSide` pixels (never scaled up).
+   *
+   * @param publicId the asset's Cloudinary public id, as stored on our rows.
+   */
+  resizedJpegUrl(publicId: string, maxSide: number): string {
+    return cloudinary.url(publicId, {
+      secure: true,
+      format: 'jpg',
+      transformation: [
+        { width: maxSide, height: maxSide, crop: 'limit', quality: 'auto' },
+      ],
+    });
+  }
+
+  /**
    * Upload an image from a buffer (e.g., from multipart form data)
    * @param file - Express.Multer.File object
    * @param options - Optional upload configuration (folder, publicId, tags, context, overwrite)

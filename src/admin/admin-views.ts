@@ -1,5 +1,6 @@
 import { ItemEntity } from '../item/entities/item.entity';
 import { UserEntity } from '../user/entities/user.entity';
+import { ListingAutoReviewEntity } from '../listing-auto-review/entities/listing-auto-review.entity';
 
 /**
  * What the back office gets for a user. Picked field by field rather than
@@ -110,3 +111,35 @@ export function toAdminItem(
 }
 
 export type AdminItem = ReturnType<typeof toAdminItem>;
+
+/**
+ * The AI review of a listing, for the moderator deciding on it. null when
+ * the listing was never auto-reviewed.
+ */
+export function toAdminAutoReview(
+  review: ListingAutoReviewEntity | null | undefined,
+) {
+  if (!review) return null;
+  return {
+    outcome: review.outcome,
+    decision: review.decision ?? null,
+    confidence: review.confidence ?? null,
+    summary: review.summary ?? null,
+    concerns: review.concerns ?? [],
+    suggested_category: review.suggested_category
+      ? {
+          id: review.suggested_category.id,
+          name: review.suggested_category.name,
+        }
+      : null,
+    category_confidence: review.category_confidence ?? null,
+    category_assigned: review.category_assigned,
+    model: review.model ?? null,
+    error: review.error ?? null,
+    queued_at: review.created_at,
+    claimed_at: review.claimed_at ?? null,
+    completed_at: review.completed_at ?? null,
+  };
+}
+
+export type AdminAutoReview = ReturnType<typeof toAdminAutoReview>;

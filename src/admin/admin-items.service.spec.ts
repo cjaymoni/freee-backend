@@ -17,7 +17,7 @@ const moderator = { userId: 'mod-1', role: UserRole.MODERATOR };
 const setup = (item: object | null) => {
   const repo = {
     findOne: jest.fn().mockResolvedValue(item),
-    update: jest.fn().mockResolvedValue({}),
+    update: jest.fn().mockResolvedValue({ affected: 1 }),
   };
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const notifications = { notify: jest.fn().mockResolvedValue(undefined) };
@@ -65,7 +65,7 @@ describe('AdminItemsService moderation', () => {
       await service[method](moderator, 'item-1', 'Because');
 
       expect(repo.update).toHaveBeenCalledWith(
-        'item-1',
+        { id: 'item-1', is_deleted: false, moderation_status: from },
         expect.objectContaining({
           moderation_status: to,
           moderation_reason: to === ModerationStatus.VISIBLE ? null : 'Because',
@@ -96,6 +96,19 @@ describe('AdminItemsService moderation', () => {
       service[method](moderator, 'item-1', 'x'),
     ).rejects.toMatchObject({ status: 409 });
     expect(repo.update).not.toHaveBeenCalled();
+  });
+
+  it('refuses, and tells nobody, when the listing changed after it was read', async () => {
+    const { service, repo, audit, notifications } = setup(
+      listing(ModerationStatus.HIDDEN),
+    );
+    repo.update.mockResolvedValueOnce({ affected: 0 });
+
+    await expect(
+      service.restore(moderator, 'item-1', 'Fine'),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(audit.record).not.toHaveBeenCalled();
+    expect(notifications.notify).not.toHaveBeenCalled();
   });
 
   it('404s on a removed or missing listing', async () => {

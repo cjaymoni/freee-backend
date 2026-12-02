@@ -16,6 +16,7 @@ import { LocationEntity } from '../user/entities/location.entity';
 import { ItemViewModule } from '../item-view/item-view.module';
 import { SearchModule } from '../search/search.module';
 import { LocationsModule } from '../locations/locations.module';
+import { ListingAutoReviewModule } from '../listing-auto-review/listing-auto-review.module';
 
 @Module({
   imports: [
@@ -30,6 +31,7 @@ import { LocationsModule } from '../locations/locations.module';
     SearchModule,
     NotificationModule,
     LocationsModule,
+    ListingAutoReviewModule,
     // Closing requests on a deleted listing closes any open confirm sheet.
     RealtimeModule,
   ],

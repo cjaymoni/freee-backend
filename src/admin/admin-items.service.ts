@@ -26,7 +26,13 @@ import { AppError } from '../common/app-error';
 import { ServiceResponseDto } from '../common/service-response.dto';
 import { escapeLike } from '../common/text-fold';
 import { AdminAuditService, StaffActor } from './admin-audit.service';
-import { AdminItem, toAdminItem, toUserRef } from './admin-views';
+import {
+  AdminItem,
+  toAdminAutoReview,
+  toAdminItem,
+  toUserRef,
+} from './admin-views';
+import { ListingAutoReviewEntity } from '../listing-auto-review/entities/listing-auto-review.entity';
 import { AdminItemQueryDto } from './dto/admin-query.dto';
 import { REVIEW_REASONS } from '../item/listing-review';
 
@@ -159,7 +165,7 @@ export class AdminItemsService {
       .getOne();
     if (!item) throw new AppError(new NotFoundException('Listing not found'));
 
-    const [requests, reports] = await Promise.all([
+    const [requests, reports, autoReview] = await Promise.all([
       this.dataSource.getRepository(ItemRequestEntity).find({
         where: { item_id: itemId },
         relations: ['requester'],
@@ -170,6 +176,10 @@ export class AdminItemsService {
         relations: ['reporter'],
         order: { createdAt: 'DESC' },
       }),
+      this.dataSource.getRepository(ListingAutoReviewEntity).findOne({
+        where: { item_id: itemId },
+        relations: ['suggested_category'],
+      }),
     ]);
     const counts = await this.requestCounts([itemId]);
 
@@ -177,6 +187,7 @@ export class AdminItemsService {
       message: 'Listing retrieved successfully',
       data: {
         ...toAdminItem(item, counts.get(itemId)),
+        auto_review: toAdminAutoReview(autoReview),
         requests: requests.map((r, i) => ({
           id: r.id,
           position: i + 1,
@@ -301,14 +312,31 @@ export class AdminItemsService {
       );
     }
 
+    // Written only if the listing is still in the state just checked, so a
+    // second moderator, or the automatic review, acting in between is not
+    // silently overwritten and the owner is not told twice.
     const moderatedAt = new Date();
-    await repo.update(itemId, {
-      moderation_status: to,
-      moderation_reason:
-        to === ModerationStatus.VISIBLE ? null : (reason ?? null),
-      moderated_by: actor.userId,
-      moderated_at: moderatedAt,
-    });
+    const { affected } = await repo.update(
+      {
+        id: itemId,
+        is_deleted: false,
+        moderation_status: item.moderation_status,
+      },
+      {
+        moderation_status: to,
+        moderation_reason:
+          to === ModerationStatus.VISIBLE ? null : (reason ?? null),
+        moderated_by: actor.userId,
+        moderated_at: moderatedAt,
+      },
+    );
+    if (!affected) {
+      throw new AppError(
+        new ConflictException(
+          'This listing changed while you were looking at it. Reload and try again.',
+        ),
+      );
+    }
 
     await this.adminAudit.record({
       actor,
