@@ -27,7 +27,12 @@ import {
   ListingAutoReviewService,
   MAX_ATTEMPTS,
 } from './listing-auto-review.service';
-import { ReviewDecision, ReviewInput, ReviewVerdict } from './listing-reviewer';
+import {
+  ReviewDecision,
+  ReviewInput,
+  ReviewVerdict,
+  ReviewerUnavailableError,
+} from './listing-reviewer';
 import { ReviewImageLoader } from './review-image-loader';
 
 /**
@@ -331,6 +336,55 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       await service().review(itemId);
 
       expect((await reviewRow(itemId)).attempts).toBe(1);
+    });
+
+    it(`retries a busy model, then hands the listing to staff on try ${MAX_ATTEMPTS}`, async () => {
+      const itemId = await queuedListing();
+      review.mockRejectedValue(
+        new ReviewerUnavailableError('Gemini answered 503: busy'),
+      );
+
+      // A fresh service per try, as each would be minutes apart, so the
+      // in-process call spacing does not slow the test.
+      for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
+        expect(await service().review(itemId)).toBe(AutoReviewOutcome.QUEUED);
+        expect(await reviewRow(itemId)).toMatchObject({
+          outcome: AutoReviewOutcome.QUEUED,
+          attempts: attempt,
+          error: 'Gemini answered 503: busy',
+          staff_notified: false,
+        });
+      }
+      expect(await service().review(itemId)).toBe(AutoReviewOutcome.FAILED);
+
+      expect(await reviewRow(itemId)).toMatchObject({
+        outcome: AutoReviewOutcome.FAILED,
+        attempts: MAX_ATTEMPTS,
+        staff_notified: true,
+      });
+      expect((await itemRow(itemId)).moderation_status).toBe(
+        ModerationStatus.HIDDEN,
+      );
+      expect(toAllStaff).toHaveBeenCalledTimes(1);
+    });
+
+    it('approves on a later try once the model answers, clearing the old error', async () => {
+      const itemId = await queuedListing();
+      review.mockRejectedValueOnce(
+        new ReviewerUnavailableError('Gemini answered 503: busy'),
+      );
+
+      await service().review(itemId);
+      expect(await service().review(itemId)).toBe(AutoReviewOutcome.APPROVED);
+
+      expect(await reviewRow(itemId)).toMatchObject({
+        outcome: AutoReviewOutcome.APPROVED,
+        attempts: 2,
+        error: null,
+      });
+      expect((await itemRow(itemId)).moderation_status).toBe(
+        ModerationStatus.VISIBLE,
+      );
     });
 
     it('gives up on a review that keeps dying, and tells staff once', async () => {

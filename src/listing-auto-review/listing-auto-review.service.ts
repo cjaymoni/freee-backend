@@ -15,7 +15,7 @@ import {
   AutoReviewOutcome,
   ListingAutoReviewEntity,
 } from './entities/listing-auto-review.entity';
-import { LISTING_REVIEWER } from './listing-reviewer';
+import { LISTING_REVIEWER, ReviewerUnavailableError } from './listing-reviewer';
 import type {
   ListingReviewer,
   ReviewCategory,
@@ -37,6 +37,11 @@ export const START_DELAY_MS = 20_000;
 export const MIN_CALL_INTERVAL_MS = 6_000;
 /** Listings waiting in memory; the rest wait in the table for the sweep. */
 export const MAX_QUEUED = 50;
+/**
+ * Wait before asking a busy model again. Gemini's "high demand" spells
+ * usually pass within minutes; MAX_ATTEMPTS bounds how long a listing waits.
+ */
+export const RETRY_DELAY_MS = 120_000;
 /** A claim older than this belongs to a worker that died; it may be retaken. */
 const STALE_CLAIM_MINUTES = 15;
 /** The sweep leaves a listing this young to the queue that create() filled. */
@@ -46,9 +51,10 @@ const SWEEP_LOOKBACK_HOURS = 24;
 /** Rows the sweep handles per pass when releasing or announcing. */
 const RELEASE_BATCH = 200;
 /**
- * Claims a review may use before it is given up on. A listing that crashes
- * the review every time would otherwise be retried, and sent to the model,
- * every STALE_CLAIM_MINUTES for ever.
+ * Claims a review may use before it is given up on: tries the model turned
+ * away as busy, and tries that crashed. Without a cap, a listing that crashes
+ * the review every time would be sent to the model every STALE_CLAIM_MINUTES
+ * for ever.
  */
 export const MAX_ATTEMPTS = 3;
 
@@ -96,8 +102,8 @@ const UNFINISHED_PARAMS = {
  *
  * The rate limit is paced inside this process only. It assumes one API
  * instance; with more, each paces itself and the provider sees the sum. A
- * 429 is harmless - that listing goes to moderators - but more instances
- * mean more of them.
+ * busy or rate-limited model is asked again after RETRY_DELAY_MS, and the
+ * listing goes to moderators once MAX_ATTEMPTS tries are used up.
  */
 @Injectable()
 export class ListingAutoReviewService {
@@ -248,11 +254,13 @@ export class ListingAutoReviewService {
    * Reviews one queued listing now and applies the result. Public for tests
    * and for the queue; callers outside this class use takeOver().
    *
-   * @returns what happened, or null when the listing is not queued or
-   * another worker already has it.
+   * @returns what happened - QUEUED when the model was busy and the review
+   * will be tried again - or null when the listing is not queued or another
+   * worker already has it.
    */
   async review(itemId: string): Promise<AutoReviewOutcome | null> {
-    if (!(await this.claim(itemId))) return null;
+    const attempt = await this.claim(itemId);
+    if (attempt === null) return null;
 
     const item = await this.dataSource.getRepository(ItemEntity).findOne({
       where: { id: itemId, is_deleted: false },
@@ -285,6 +293,12 @@ export class ListingAutoReviewService {
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof ReviewerUnavailableError && attempt < MAX_ATTEMPTS) {
+        this.logger.warn(
+          `Auto-review of listing ${itemId} will be retried (attempt ${attempt} of ${MAX_ATTEMPTS}): ${message}`,
+        );
+        return this.retryLater(itemId, message);
+      }
       this.logger.warn(`Auto-review of listing ${itemId} failed: ${message}`);
       return this.fail(item, message);
     }
@@ -319,8 +333,9 @@ export class ListingAutoReviewService {
 
   /** One queued review. Never rejects, so the chain behind it keeps going. */
   private async runQueued(itemId: string): Promise<void> {
+    let outcome: AutoReviewOutcome | null = null;
     try {
-      await this.review(itemId);
+      outcome = await this.review(itemId);
     } catch (error) {
       // Only a database failure lands here. The row stays queued or pending,
       // and the sweep retries it once any claim has gone stale.
@@ -330,6 +345,11 @@ export class ListingAutoReviewService {
       );
     } finally {
       this.queued.delete(itemId);
+    }
+    // Queued again after the slot is freed, or enqueue() would see it taken.
+    // If memory is full, or the process restarts, the sweep picks it up.
+    if (outcome === AutoReviewOutcome.QUEUED) {
+      this.enqueue(itemId, RETRY_DELAY_MS);
     }
   }
 
@@ -343,8 +363,11 @@ export class ListingAutoReviewService {
   /**
    * Takes a queued listing, or retakes one a dead worker left pending. One
    * conditional UPDATE, so two workers cannot both win.
+   *
+   * @returns which attempt this is, counting from 1, or null when the
+   * listing was not there to take.
    */
-  private async claim(itemId: string): Promise<boolean> {
+  private async claim(itemId: string): Promise<number | null> {
     const result = await this.dataSource
       .createQueryBuilder()
       .update(ListingAutoReviewEntity)
@@ -357,8 +380,10 @@ export class ListingAutoReviewService {
         `item_id = :itemId AND attempts < :maxAttempts AND ${unfinishedSql('')}`,
         { itemId, maxAttempts: MAX_ATTEMPTS, ...UNFINISHED_PARAMS },
       )
+      .returning(['attempts'])
       .execute();
-    return (result.affected ?? 0) > 0;
+    const [row] = result.raw as { attempts: number }[];
+    return row ? row.attempts : null;
   }
 
   /**
@@ -521,6 +546,24 @@ export class ListingAutoReviewService {
       )
       .execute();
     return (result.affected ?? 0) > 0;
+  }
+
+  /**
+   * Puts a claimed review back in the queue, keeping the reason so the back
+   * office can show why it is waiting. Staff are not told yet: the listing
+   * may still go live on the next try.
+   */
+  private async retryLater(
+    itemId: string,
+    error: string,
+  ): Promise<AutoReviewOutcome> {
+    await this.dataSource
+      .getRepository(ListingAutoReviewEntity)
+      .update(
+        { item_id: itemId, outcome: AutoReviewOutcome.PENDING },
+        { outcome: AutoReviewOutcome.QUEUED, error },
+      );
+    return AutoReviewOutcome.QUEUED;
   }
 
   /** Records why the review could not run and hands the listing to staff. */

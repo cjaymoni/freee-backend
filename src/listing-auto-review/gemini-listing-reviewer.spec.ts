@@ -5,7 +5,11 @@ import {
   parseResponse,
 } from './gemini-listing-reviewer';
 import { DEFAULT_GEMINI_MODEL } from './gemini.constants';
-import { ReviewDecision, ReviewInput } from './listing-reviewer';
+import {
+  ReviewDecision,
+  ReviewInput,
+  ReviewerUnavailableError,
+} from './listing-reviewer';
 
 const input: ReviewInput = {
   title: 'Blue sofa',
@@ -190,16 +194,53 @@ describe('GeminiListingReviewer', () => {
     expect(verdict.model).toBe(DEFAULT_GEMINI_MODEL);
   });
 
-  it('throws with the status when Gemini refuses, e.g. a rate limit', async () => {
-    fetchMock.mockResolvedValue({
-      ok: false,
-      status: 429,
-      text: () => Promise.resolve('Resource exhausted'),
-    });
+  const refusal = (status: number) => ({
+    ok: false,
+    status,
+    text: () => Promise.resolve('Try again later'),
+  });
+
+  it.each([429, 500, 502, 503, 504])(
+    'reports %i as busy, so the listing is tried again',
+    async (status) => {
+      fetchMock.mockResolvedValue(refusal(status));
+      const reviewer = new GeminiListingReviewer(
+        config({ GEMINI_API_KEY: 'test-key' }),
+      );
+
+      const error = await reviewer.review(input).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ReviewerUnavailableError);
+      expect((error as Error).message).toContain(String(status));
+    },
+  );
+
+  it.each([400, 403, 404])(
+    'reports %i as a plain failure, for a moderator',
+    async (status) => {
+      fetchMock.mockResolvedValue(refusal(status));
+      const reviewer = new GeminiListingReviewer(
+        config({ GEMINI_API_KEY: 'test-key' }),
+      );
+
+      const error = await reviewer.review(input).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(ReviewerUnavailableError);
+      expect((error as Error).message).toContain(String(status));
+    },
+  );
+
+  it('reports a timeout or lost connection as busy', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
     const reviewer = new GeminiListingReviewer(
       config({ GEMINI_API_KEY: 'test-key' }),
     );
-    await expect(reviewer.review(input)).rejects.toThrow('429');
+
+    const error = await reviewer.review(input).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ReviewerUnavailableError);
+    expect((error as Error).message).toContain('fetch failed');
   });
 
   it('refuses a model name that would change the URL', () => {
