@@ -18,7 +18,9 @@ import {
   AUTO_CATEGORIZED,
   ListingAutoReviewService,
   MAX_QUEUED,
+  MAX_ATTEMPTS,
   MIN_CALL_INTERVAL_MS,
+  RETRY_DELAY_MS,
   START_DELAY_MS,
 } from './listing-auto-review.service';
 import {
@@ -26,6 +28,7 @@ import {
   ReviewDecision,
   ReviewInput,
   ReviewVerdict,
+  ReviewerUnavailableError,
 } from './listing-reviewer';
 import { ReviewImageLoader } from './review-image-loader';
 
@@ -92,7 +95,7 @@ interface UpdateCall {
  * the stand-in answers those by what is being set: `claimed`, `published`
  * and `categorized` say whether the claim, the publish and the category
  * fill find their row, and `alreadyNotified` lists listings staff have
- * already heard about.
+ * already heard about. Each claim counts up from `priorAttempts`.
  */
 function setup(
   options: {
@@ -102,6 +105,8 @@ function setup(
     verdict?: ReviewVerdict | Error;
     photos?: number;
     claimed?: boolean;
+    /** Claims the listing had before this test's first one. */
+    priorAttempts?: number;
     configured?: boolean;
     settings?: Partial<SettingValues>;
     published?: number;
@@ -119,7 +124,10 @@ function setup(
   const lockedItem =
     options.lockedItem === undefined ? item : options.lockedItem;
   const notified = new Set(options.alreadyNotified ?? []);
+  let attempts = options.priorAttempts ?? 0;
   const reviewUpdates: Record<string, unknown>[] = [];
+  /** What each plain row update matched on, in step with reviewUpdates. */
+  const reviewMatches: Record<string, unknown>[] = [];
   const updates: UpdateCall[] = [];
 
   const itemRepo = {
@@ -147,10 +155,13 @@ function setup(
       ),
   };
   const reviewRepo = {
-    update: jest.fn((_: unknown, values: Record<string, unknown>) => {
-      reviewUpdates.push(values);
-      return Promise.resolve({});
-    }),
+    update: jest.fn(
+      (match: Record<string, unknown>, values: Record<string, unknown>) => {
+        reviewMatches.push(match);
+        reviewUpdates.push(values);
+        return Promise.resolve({ affected: 1 });
+      },
+    ),
     createQueryBuilder: () => sweepQuery,
   };
   const repos = new Map<unknown, unknown>([
@@ -179,7 +190,9 @@ function setup(
       return { raw: ids.map((item_id) => ({ item_id })) };
     }
     if (values.outcome === AutoReviewOutcome.PENDING) {
-      return { affected: options.claimed === false ? 0 : 1 };
+      if (options.claimed === false) return { affected: 0, raw: [] };
+      attempts += 1;
+      return { affected: 1, raw: [{ attempts }] };
     }
     return { affected: 1 };
   };
@@ -280,6 +293,7 @@ function setup(
     notifications,
     staffInbox,
     reviewUpdates,
+    reviewMatches,
     claims,
     itemWrites,
     closed,
@@ -436,15 +450,48 @@ describe('ListingAutoReviewService.review', () => {
   });
 
   it('sends the listing to moderators when the model fails', async () => {
-    const t = setup({ verdict: new Error('Gemini answered 429: quota') });
+    const t = setup({ verdict: new Error('Gemini answered 400: bad request') });
 
     expect(await t.service.review(ITEM_ID)).toBe(AutoReviewOutcome.FAILED);
 
     expect(t.reviewUpdates[0]).toMatchObject({
       outcome: AutoReviewOutcome.FAILED,
-      error: 'Gemini answered 429: quota',
+      error: 'Gemini answered 400: bad request',
     });
     expect(t.itemWrites()).toEqual([]);
+    expect(t.staffInbox.toAllStaff).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues the listing again, quietly, when the model is busy', async () => {
+    const t = setup({
+      verdict: new ReviewerUnavailableError('Gemini answered 503: busy'),
+    });
+
+    expect(await t.service.review(ITEM_ID)).toBe(AutoReviewOutcome.QUEUED);
+
+    expect(t.reviewUpdates).toEqual([
+      { outcome: AutoReviewOutcome.QUEUED, error: 'Gemini answered 503: busy' },
+    ]);
+    // Only the claim this worker holds: still pending, on this attempt.
+    expect(t.reviewMatches).toEqual([
+      { item_id: ITEM_ID, outcome: AutoReviewOutcome.PENDING, attempts: 1 },
+    ]);
+    expect(t.itemWrites()).toEqual([]);
+    expect(t.staffInbox.toAllStaff).not.toHaveBeenCalled();
+  });
+
+  it(`sends the listing to moderators when the model is still busy on try ${MAX_ATTEMPTS}`, async () => {
+    const t = setup({
+      verdict: new ReviewerUnavailableError('Gemini answered 503: busy'),
+      priorAttempts: MAX_ATTEMPTS - 1,
+    });
+
+    expect(await t.service.review(ITEM_ID)).toBe(AutoReviewOutcome.FAILED);
+
+    expect(t.reviewUpdates[0]).toMatchObject({
+      outcome: AutoReviewOutcome.FAILED,
+      error: 'Gemini answered 503: busy',
+    });
     expect(t.staffInbox.toAllStaff).toHaveBeenCalledTimes(1);
   });
 
@@ -624,6 +671,43 @@ describe('ListingAutoReviewService queue', () => {
     await jest.advanceTimersByTimeAsync(START_DELAY_MS);
 
     expect(t.claims()).toHaveLength(2);
+  });
+
+  it(`asks a busy model again after ${RETRY_DELAY_MS / 1000}s and applies the answer`, async () => {
+    const t = setup();
+    t.review.mockRejectedValueOnce(
+      new ReviewerUnavailableError('Gemini answered 503: busy'),
+    );
+
+    await t.service.takeOver(heldListing());
+    await jest.advanceTimersByTimeAsync(START_DELAY_MS);
+    expect(t.review).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(RETRY_DELAY_MS - 1);
+    expect(t.review).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(MIN_CALL_INTERVAL_MS);
+
+    expect(t.review).toHaveBeenCalledTimes(2);
+    expect(t.claims()).toHaveLength(2);
+    expect(t.itemWrites()).toContainEqual(
+      expect.objectContaining({ moderation_status: ModerationStatus.VISIBLE }),
+    );
+    expect(t.staffInbox.toAllStaff).not.toHaveBeenCalled();
+  });
+
+  it(`stops asking a busy model after ${MAX_ATTEMPTS} tries and tells staff once`, async () => {
+    const t = setup({
+      verdict: new ReviewerUnavailableError('Gemini answered 503: busy'),
+    });
+
+    await t.service.takeOver(heldListing());
+    await jest.runAllTimersAsync();
+
+    expect(t.review).toHaveBeenCalledTimes(MAX_ATTEMPTS);
+    expect(t.reviewUpdates.at(-1)).toMatchObject({
+      outcome: AutoReviewOutcome.FAILED,
+    });
+    expect(t.staffInbox.toAllStaff).toHaveBeenCalledTimes(1);
   });
 
   it('logs a database failure, lets nothing escape, and frees the listing to be queued again', async () => {

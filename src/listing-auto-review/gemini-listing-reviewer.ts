@@ -5,6 +5,7 @@ import {
   ReviewDecision,
   ReviewInput,
   ReviewVerdict,
+  ReviewerUnavailableError,
 } from './listing-reviewer';
 import { DEFAULT_GEMINI_MODEL, GEMINI_MODEL_PATTERN } from './gemini.constants';
 
@@ -16,6 +17,11 @@ const MAX_CONCERNS = 10;
 const MAX_CONCERN_LENGTH = 300;
 const MAX_SUMMARY_LENGTH = 1000;
 const MAX_ERROR_BODY_LENGTH = 300;
+/**
+ * Statuses that mean "busy, try later": rate limited, or a server error. The
+ * free tier answers 503 "high demand" often enough to matter.
+ */
+const TEMPORARY_STATUSES = new Set([429, 500, 502, 503, 504]);
 /** Finish reasons that mean Google's own filters stopped the answer. */
 const SAFETY_FINISH_REASONS = new Set([
   'SAFETY',
@@ -92,25 +98,57 @@ export class GeminiListingReviewer implements ListingReviewer {
     if (!this.isConfigured()) {
       throw new Error('GEMINI_API_KEY is not set');
     }
-    const response = await fetch(
-      `${GEMINI_API_BASE}/models/${this.model}:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': this.apiKey,
+    let response: Response;
+    try {
+      response = await fetch(
+        `${GEMINI_API_BASE}/models/${this.model}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': this.apiKey,
+          },
+          body: JSON.stringify(buildRequest(input)),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         },
-        body: JSON.stringify(buildRequest(input)),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      },
-    );
+      );
+    } catch (error) {
+      // fetch only rejects when no answer came back: a timeout or a network
+      // failure. Neither says anything about the listing.
+      throw new ReviewerUnavailableError(
+        `Gemini could not be reached: ${describeFetchError(error)}`,
+      );
+    }
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, MAX_ERROR_BODY_LENGTH);
-      throw new Error(`Gemini answered ${response.status}: ${detail}`);
+      // The body only explains the status. Failing to read it, say on a
+      // reset connection, must not turn a busy answer into a hard failure.
+      const detail = (await response.text().catch(() => '')).slice(
+        0,
+        MAX_ERROR_BODY_LENGTH,
+      );
+      const message = `Gemini answered ${response.status}: ${detail}`;
+      throw TEMPORARY_STATUSES.has(response.status)
+        ? new ReviewerUnavailableError(message)
+        : new Error(message);
     }
     const body = (await response.json()) as GeminiResponse;
     return parseResponse(body, input, this.model);
   }
+}
+
+/**
+ * fetch's own message is often just "fetch failed"; the network error that
+ * explains it (ECONNRESET, ENOTFOUND, a connect timeout) is in `cause`.
+ */
+function describeFetchError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = error.cause as
+    | { code?: unknown; message?: unknown }
+    | undefined;
+  const detail = cause?.code ?? cause?.message;
+  return typeof detail === 'string' && detail !== ''
+    ? `${error.message} (${detail})`
+    : error.message;
 }
 
 /** The generateContent body: instructions, the listing, its photos, and the answer schema. */

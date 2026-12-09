@@ -55,6 +55,18 @@ export interface ReviewVerdict {
   model: string;
 }
 
+/**
+ * The model could not answer now but may in a minute: it is busy, rate
+ * limited, timed out or unreachable. The service tries such a listing again
+ * later instead of handing it to moderators straight away.
+ */
+export class ReviewerUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ReviewerUnavailableError';
+  }
+}
+
 export interface ListingReviewer {
   /** False when the provider has no credentials; the feature then stays off. */
   isConfigured(): boolean;
@@ -62,9 +74,11 @@ export interface ListingReviewer {
   /**
    * Asks the model about one listing.
    *
-   * @throws Error when the provider cannot be reached, refuses, rate limits
-   * or answers in a shape that does not match ReviewVerdict. The caller
-   * treats every failure as "send it to a moderator".
+   * @throws ReviewerUnavailableError when the provider is busy, rate limits,
+   * times out or cannot be reached; the caller tries again later.
+   * @throws Error when the provider refuses for any other reason or answers
+   * in a shape that does not match ReviewVerdict; the caller sends the
+   * listing to a moderator.
    */
   review(input: ReviewInput): Promise<ReviewVerdict>;
 }
