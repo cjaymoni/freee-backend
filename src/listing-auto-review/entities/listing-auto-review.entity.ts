@@ -96,7 +96,10 @@ export class ListingAutoReviewEntity {
   @Column({ type: 'varchar', length: 100, nullable: true })
   model: string | null;
 
-  /** Why a FAILED or SKIPPED review did not act. Never holds secrets. */
+  /**
+   * Why a FAILED or SKIPPED review did not act, or, on a QUEUED one, why its
+   * last try did not finish (a busy model). Never holds secrets.
+   */
   @Column({ type: 'text', nullable: true })
   error: string | null;
 
@@ -111,7 +114,10 @@ export class ListingAutoReviewEntity {
   @Column({ type: 'int', default: 0 })
   attempts: number;
 
-  /** When a worker took it; null while queued. */
+  /**
+   * When a worker last took it: null until the first try, and kept when a
+   * busy model sends it back to the queue, so the next try waits.
+   */
   @Column({ type: 'timestamp', nullable: true })
   claimed_at: Date | null;
 

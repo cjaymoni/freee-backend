@@ -126,6 +126,8 @@ function setup(
   const notified = new Set(options.alreadyNotified ?? []);
   let attempts = options.priorAttempts ?? 0;
   const reviewUpdates: Record<string, unknown>[] = [];
+  /** What each plain row update matched on, in step with reviewUpdates. */
+  const reviewMatches: Record<string, unknown>[] = [];
   const updates: UpdateCall[] = [];
 
   const itemRepo = {
@@ -153,10 +155,13 @@ function setup(
       ),
   };
   const reviewRepo = {
-    update: jest.fn((_: unknown, values: Record<string, unknown>) => {
-      reviewUpdates.push(values);
-      return Promise.resolve({});
-    }),
+    update: jest.fn(
+      (match: Record<string, unknown>, values: Record<string, unknown>) => {
+        reviewMatches.push(match);
+        reviewUpdates.push(values);
+        return Promise.resolve({ affected: 1 });
+      },
+    ),
     createQueryBuilder: () => sweepQuery,
   };
   const repos = new Map<unknown, unknown>([
@@ -288,6 +293,7 @@ function setup(
     notifications,
     staffInbox,
     reviewUpdates,
+    reviewMatches,
     claims,
     itemWrites,
     closed,
@@ -465,6 +471,10 @@ describe('ListingAutoReviewService.review', () => {
 
     expect(t.reviewUpdates).toEqual([
       { outcome: AutoReviewOutcome.QUEUED, error: 'Gemini answered 503: busy' },
+    ]);
+    // Only the claim this worker holds: still pending, on this attempt.
+    expect(t.reviewMatches).toEqual([
+      { item_id: ITEM_ID, outcome: AutoReviewOutcome.PENDING, attempts: 1 },
     ]);
     expect(t.itemWrites()).toEqual([]);
     expect(t.staffInbox.toAllStaff).not.toHaveBeenCalled();

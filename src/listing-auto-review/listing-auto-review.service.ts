@@ -84,6 +84,15 @@ const isAwaitingReview = (
  */
 const unfinishedSql = (prefix: 'r.' | '') =>
   `(${prefix}outcome = :queued OR (${prefix}outcome = :pending AND ${prefix}claimed_at < now() - make_interval(mins => :stale)))`;
+/**
+ * SQL for "not tried within RETRY_DELAY_MS". A busy model sets the row back
+ * to queued with claimed_at still set, so every path that takes a queued
+ * row - the in-memory timer, this or another instance's sweep - waits out
+ * the same gap. Needs the :retryGap parameter (seconds).
+ */
+const restedSql = (prefix: 'r.' | '') =>
+  `(${prefix}claimed_at IS NULL OR ${prefix}claimed_at < now() - make_interval(secs => :retryGap))`;
+
 const UNFINISHED_PARAMS = {
   queued: AutoReviewOutcome.QUEUED,
   pending: AutoReviewOutcome.PENDING,
@@ -200,6 +209,7 @@ export class ListingAutoReviewService {
       .select('r.item_id', 'item_id')
       .where(unfinishedSql('r.'), UNFINISHED_PARAMS)
       .andWhere('r.attempts < :maxAttempts', { maxAttempts: MAX_ATTEMPTS })
+      .andWhere(restedSql('r.'), { retryGap: RETRY_DELAY_MS / 1000 })
       .andWhere('r.created_at < now() - make_interval(mins => :minAge)', {
         minAge: SWEEP_MIN_AGE_MINUTES,
       })
@@ -209,7 +219,11 @@ export class ListingAutoReviewService {
     return rows.map((r) => r.item_id);
   }
 
-  /** Closes stale claims that have used every attempt, as FAILED. */
+  /**
+   * Closes unfinished reviews that have used every attempt, as FAILED: stale
+   * claims, and any row left queued with no tries left. claim() would never
+   * take either again, so without this the listing would wait unseen.
+   */
   private async giveUpOnStuck(): Promise<void> {
     await this.dataSource
       .createQueryBuilder()
@@ -219,10 +233,10 @@ export class ListingAutoReviewService {
         error: FAILED_GAVE_UP,
         completed_at: new Date(),
       })
-      .where(
-        `outcome = :pending AND attempts >= :maxAttempts AND claimed_at < now() - make_interval(mins => :stale)`,
-        { ...UNFINISHED_PARAMS, maxAttempts: MAX_ATTEMPTS },
-      )
+      .where(`attempts >= :maxAttempts AND ${unfinishedSql('')}`, {
+        ...UNFINISHED_PARAMS,
+        maxAttempts: MAX_ATTEMPTS,
+      })
       .execute();
   }
 
@@ -297,7 +311,7 @@ export class ListingAutoReviewService {
         this.logger.warn(
           `Auto-review of listing ${itemId} will be retried (attempt ${attempt} of ${MAX_ATTEMPTS}): ${message}`,
         );
-        return this.retryLater(itemId, message);
+        return this.retryLater(itemId, attempt, message);
       }
       this.logger.warn(`Auto-review of listing ${itemId} failed: ${message}`);
       return this.fail(item, message);
@@ -377,8 +391,13 @@ export class ListingAutoReviewService {
         attempts: () => 'attempts + 1',
       })
       .where(
-        `item_id = :itemId AND attempts < :maxAttempts AND ${unfinishedSql('')}`,
-        { itemId, maxAttempts: MAX_ATTEMPTS, ...UNFINISHED_PARAMS },
+        `item_id = :itemId AND attempts < :maxAttempts AND ${unfinishedSql('')} AND ${restedSql('')}`,
+        {
+          itemId,
+          maxAttempts: MAX_ATTEMPTS,
+          retryGap: RETRY_DELAY_MS / 1000,
+          ...UNFINISHED_PARAMS,
+        },
       )
       .returning(['attempts'])
       .execute();
@@ -552,17 +571,31 @@ export class ListingAutoReviewService {
    * Puts a claimed review back in the queue, keeping the reason so the back
    * office can show why it is waiting. Staff are not told yet: the listing
    * may still go live on the next try.
+   *
+   * @returns QUEUED, or null when this worker no longer holds the claim -
+   * another took it over as stale - so that worker's result stands.
    */
   private async retryLater(
     itemId: string,
+    attempt: number,
     error: string,
-  ): Promise<AutoReviewOutcome> {
-    await this.dataSource
+  ): Promise<AutoReviewOutcome | null> {
+    const result = await this.dataSource
       .getRepository(ListingAutoReviewEntity)
       .update(
-        { item_id: itemId, outcome: AutoReviewOutcome.PENDING },
+        {
+          item_id: itemId,
+          outcome: AutoReviewOutcome.PENDING,
+          attempts: attempt,
+        },
         { outcome: AutoReviewOutcome.QUEUED, error },
       );
+    if (!result.affected) {
+      this.logger.warn(
+        `Auto-review of listing ${itemId} lost its claim (attempt ${attempt}) to another worker; leaving it to that one`,
+      );
+      return null;
+    }
     return AutoReviewOutcome.QUEUED;
   }
 

@@ -115,13 +115,17 @@ export class GeminiListingReviewer implements ListingReviewer {
     } catch (error) {
       // fetch only rejects when no answer came back: a timeout or a network
       // failure. Neither says anything about the listing.
-      const reason = error instanceof Error ? error.message : String(error);
       throw new ReviewerUnavailableError(
-        `Gemini could not be reached: ${reason}`,
+        `Gemini could not be reached: ${describeFetchError(error)}`,
       );
     }
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, MAX_ERROR_BODY_LENGTH);
+      // The body only explains the status. Failing to read it, say on a
+      // reset connection, must not turn a busy answer into a hard failure.
+      const detail = (await response.text().catch(() => '')).slice(
+        0,
+        MAX_ERROR_BODY_LENGTH,
+      );
       const message = `Gemini answered ${response.status}: ${detail}`;
       throw TEMPORARY_STATUSES.has(response.status)
         ? new ReviewerUnavailableError(message)
@@ -130,6 +134,21 @@ export class GeminiListingReviewer implements ListingReviewer {
     const body = (await response.json()) as GeminiResponse;
     return parseResponse(body, input, this.model);
   }
+}
+
+/**
+ * fetch's own message is often just "fetch failed"; the network error that
+ * explains it (ECONNRESET, ENOTFOUND, a connect timeout) is in `cause`.
+ */
+function describeFetchError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const cause = error.cause as
+    | { code?: unknown; message?: unknown }
+    | undefined;
+  const detail = cause?.code ?? cause?.message;
+  return typeof detail === 'string' && detail !== ''
+    ? `${error.message} (${detail})`
+    : error.message;
 }
 
 /** The generateContent body: instructions, the listing, its photos, and the answer schema. */

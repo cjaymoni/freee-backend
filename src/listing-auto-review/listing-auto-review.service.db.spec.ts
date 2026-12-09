@@ -26,6 +26,7 @@ import {
 import {
   ListingAutoReviewService,
   MAX_ATTEMPTS,
+  RETRY_DELAY_MS,
 } from './listing-auto-review.service';
 import {
   ReviewDecision,
@@ -109,6 +110,13 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       enqueue.mock.calls.map(([id]: unknown[]) => id as string).sort();
     return { subject, queued };
   };
+
+  /** Plays RETRY_DELAY_MS passing since the review was last tried. */
+  const waitOutRetryGap = (itemId: string) =>
+    ds.query(
+      `UPDATE listing_auto_reviews SET claimed_at = claimed_at - make_interval(secs => $2) WHERE item_id = $1`,
+      [itemId, RETRY_DELAY_MS / 1000],
+    );
 
   const reviewRow = (itemId: string) =>
     ds.getRepository(ListingAutoReviewEntity).findOneByOrFail({
@@ -265,6 +273,7 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       `UPDATE listing_auto_reviews SET outcome = 'queued' WHERE item_id = $1`,
       [itemId],
     );
+    await waitOutRetryGap(itemId);
     review.mockRejectedValue(new Error('429'));
     expect(await service().review(itemId)).toBe(AutoReviewOutcome.FAILED);
     expect(toAllStaff).toHaveBeenCalledTimes(1);
@@ -354,6 +363,7 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
           error: 'Gemini answered 503: busy',
           staff_notified: false,
         });
+        await waitOutRetryGap(itemId);
       }
       expect(await service().review(itemId)).toBe(AutoReviewOutcome.FAILED);
 
@@ -368,6 +378,88 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       expect(toAllStaff).toHaveBeenCalledTimes(1);
     });
 
+    /** A queued listing whose first try met a busy model, handed over long ago. */
+    const busyOnce = async () => {
+      const itemId = await queuedListing();
+      await ds.query(
+        `UPDATE listing_auto_reviews SET created_at = now() - interval '1 hour' WHERE item_id = $1`,
+        [itemId],
+      );
+      review.mockRejectedValueOnce(
+        new ReviewerUnavailableError('Gemini answered 503: busy'),
+      );
+      expect(await service().review(itemId)).toBe(AutoReviewOutcome.QUEUED);
+      return itemId;
+    };
+
+    it(`makes every sweep wait ${RETRY_DELAY_MS / 1000}s before retrying a busy model`, async () => {
+      const itemId = await busyOnce();
+
+      const early = sweeper();
+      await early.subject.sweep();
+      expect(early.queued()).toEqual([]);
+      expect(await service().review(itemId)).toBeNull();
+
+      await waitOutRetryGap(itemId);
+      const later = sweeper();
+      await later.subject.sweep();
+      expect(later.queued()).toEqual([itemId]);
+      expect(await service().review(itemId)).toBe(AutoReviewOutcome.APPROVED);
+    });
+
+    it('hands a listing waiting to retry to moderators, once, when switched off', async () => {
+      const itemId = await busyOnce();
+
+      const off = sweeper({ 'listings.auto_review': false });
+      await off.subject.sweep();
+      await off.subject.sweep();
+
+      expect(await reviewRow(itemId)).toMatchObject({
+        outcome: AutoReviewOutcome.FAILED,
+        staff_notified: true,
+      });
+      expect(toAllStaff).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a claim another worker took over alone when the model was busy', async () => {
+      const itemId = await queuedListing();
+      review.mockImplementationOnce(async () => {
+        // Another worker retakes the claim as stale while this call hangs.
+        await ds.query(
+          `UPDATE listing_auto_reviews SET attempts = attempts + 1, claimed_at = now() WHERE item_id = $1`,
+          [itemId],
+        );
+        throw new ReviewerUnavailableError('Gemini answered 503: busy');
+      });
+
+      expect(await service().review(itemId)).toBeNull();
+
+      expect(await reviewRow(itemId)).toMatchObject({
+        outcome: AutoReviewOutcome.PENDING,
+        attempts: 2,
+        error: null,
+      });
+      expect(toAllStaff).not.toHaveBeenCalled();
+    });
+
+    it('gives up on a review left queued with no tries left, and tells staff once', async () => {
+      const itemId = await queuedListing();
+      await ds.query(
+        `UPDATE listing_auto_reviews SET attempts = $2, claimed_at = now() - interval '1 hour' WHERE item_id = $1`,
+        [itemId, MAX_ATTEMPTS],
+      );
+
+      const { subject } = sweeper();
+      await subject.sweep();
+      await subject.sweep();
+
+      expect(await reviewRow(itemId)).toMatchObject({
+        outcome: AutoReviewOutcome.FAILED,
+        staff_notified: true,
+      });
+      expect(toAllStaff).toHaveBeenCalledTimes(1);
+    });
+
     it('approves on a later try once the model answers, clearing the old error', async () => {
       const itemId = await queuedListing();
       review.mockRejectedValueOnce(
@@ -375,6 +467,7 @@ describeWithDatabase('ListingAutoReviewService on Postgres', () => {
       );
 
       await service().review(itemId);
+      await waitOutRetryGap(itemId);
       expect(await service().review(itemId)).toBe(AutoReviewOutcome.APPROVED);
 
       expect(await reviewRow(itemId)).toMatchObject({

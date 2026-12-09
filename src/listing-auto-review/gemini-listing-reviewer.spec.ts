@@ -231,8 +231,14 @@ describe('GeminiListingReviewer', () => {
     },
   );
 
-  it('reports a timeout or lost connection as busy', async () => {
-    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+  it('reports a lost connection as busy, with the network cause', async () => {
+    fetchMock.mockRejectedValue(
+      new TypeError('fetch failed', {
+        cause: Object.assign(new Error('read ECONNRESET'), {
+          code: 'ECONNRESET',
+        }),
+      }),
+    );
     const reviewer = new GeminiListingReviewer(
       config({ GEMINI_API_KEY: 'test-key' }),
     );
@@ -240,7 +246,43 @@ describe('GeminiListingReviewer', () => {
     const error = await reviewer.review(input).catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(ReviewerUnavailableError);
-    expect((error as Error).message).toContain('fetch failed');
+    expect((error as Error).message).toBe(
+      'Gemini could not be reached: fetch failed (ECONNRESET)',
+    );
+  });
+
+  it('reports a timeout as busy', async () => {
+    // What AbortSignal.timeout makes fetch reject with.
+    fetchMock.mockRejectedValue(
+      new DOMException(
+        'The operation was aborted due to timeout',
+        'TimeoutError',
+      ),
+    );
+    const reviewer = new GeminiListingReviewer(
+      config({ GEMINI_API_KEY: 'test-key' }),
+    );
+
+    const error = await reviewer.review(input).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ReviewerUnavailableError);
+    expect((error as Error).message).toContain('timeout');
+  });
+
+  it('still reports a busy answer as busy when its body cannot be read', async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 503,
+      text: () => Promise.reject(new TypeError('terminated')),
+    });
+    const reviewer = new GeminiListingReviewer(
+      config({ GEMINI_API_KEY: 'test-key' }),
+    );
+
+    const error = await reviewer.review(input).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ReviewerUnavailableError);
+    expect((error as Error).message).toBe('Gemini answered 503: ');
   });
 
   it('refuses a model name that would change the URL', () => {
