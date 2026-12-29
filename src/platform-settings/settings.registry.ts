@@ -186,6 +186,30 @@ export const SETTINGS = {
     unit: 'per day',
     zeroMeans: UNLIMITED,
   },
+  'requests.max_per_period_per_user': {
+    group: 'requests',
+    type: 'number',
+    label: 'Requests per period',
+    description:
+      'How many items one user may ask for in the rolling period set below, cancelled ones included. Set it to 0 to remove the limit.',
+    default: 1,
+    min: 0,
+    max: 500,
+    unit: 'requests',
+    zeroMeans: UNLIMITED,
+  },
+  'requests.cap_period_months': {
+    group: 'requests',
+    type: 'number',
+    label: 'Period length',
+    description:
+      'How far back the requests-per-period cap above counts. Has no effect while that cap is off.',
+    default: 1,
+    min: 1,
+    // Pinned to MAX_WINDOW_MONTHS in common/within-last.
+    max: 12,
+    unit: 'months',
+  },
   'requests.max_pickup_code_attempts': {
     group: 'requests',
     type: 'number',

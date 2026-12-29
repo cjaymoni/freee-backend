@@ -651,7 +651,12 @@ describe('ItemRequestService', () => {
     });
 
     it('allows one more while the requester is under the cap', async () => {
-      await build({ 'requests.max_active_per_user': 3 });
+      // Only the open cap is under test; the per-period cap that ships on
+      // would otherwise refuse first, since every count here is the same.
+      await build({
+        'requests.max_active_per_user': 3,
+        'requests.max_per_period_per_user': 0,
+      });
       const manager = setup(2);
 
       await expect(
@@ -672,10 +677,70 @@ describe('ItemRequestService', () => {
       ).rejects.toThrow('You can make 5 requests a day');
     });
 
-    it('counts nothing and takes no lock when both caps are off', async () => {
+    it('refuses a request once the requester is at the per-period cap', async () => {
+      await build({
+        'requests.max_per_period_per_user': 4,
+        'requests.cap_period_months': 2,
+      });
+      setup(4);
+
+      await expect(
+        service.createRequest('requester', { item_id: 'item-1' }),
+      ).rejects.toThrow('You can make 4 requests every 2 months');
+    });
+
+    it('ships allowing one request a month', async () => {
+      await build();
+      setup(1);
+
+      await expect(
+        service.createRequest('requester', { item_id: 'item-1' }),
+      ).rejects.toThrow('You can make 1 request every month');
+    });
+
+    it('lets a requester with nothing in the past month ask under the shipped cap', async () => {
+      await build();
+      setup(0);
+
+      await expect(
+        service.createRequest('requester', { item_id: 'item-1' }),
+      ).resolves.toMatchObject({ state: true });
+    });
+
+    it('names a one-month period in the singular', async () => {
+      await build({
+        'requests.max_per_period_per_user': 1,
+        'requests.cap_period_months': 1,
+      });
+      setup(1);
+
+      await expect(
+        service.createRequest('requester', { item_id: 'item-1' }),
+      ).rejects.toThrow('You can make 1 request every month');
+    });
+
+    it('allows one more while the requester is under the per-period cap', async () => {
+      await build({
+        'requests.max_per_period_per_user': 4,
+        'requests.cap_period_months': 2,
+      });
+      const manager = setup(3);
+
+      await expect(
+        service.createRequest('requester', { item_id: 'item-1' }),
+      ).resolves.toMatchObject({ state: true });
+      expect(manager.query).toHaveBeenCalledWith(
+        expect.stringContaining('pg_advisory_xact_lock'),
+        [LockNamespace.REQUEST_CAP, 'requester'],
+      );
+    });
+
+    it('counts nothing and takes no lock when every cap is off', async () => {
       await build({
         'requests.max_active_per_user': 0,
         'requests.max_per_day_per_user': 0,
+        'requests.max_per_period_per_user': 0,
+        'requests.cap_period_months': 6,
       });
       const manager = setup(99);
 

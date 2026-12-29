@@ -12,6 +12,7 @@ import {
 } from './settings.registry';
 import { SEED_MARKER_KEY } from './platform-settings.service';
 import { MAX_PAGE_LIMIT } from '../common/assert-paging';
+import { MAX_WINDOW_MONTHS } from '../common/within-last';
 import {
   MAX_CHAT_IMAGE_BYTES,
   MAX_MESSAGE_LENGTH,
@@ -37,6 +38,7 @@ const PINNED_CEILINGS: [SettingKey, number][] = [
   ['chat.max_message_length', MAX_MESSAGE_LENGTH],
   ['chat.max_image_mb', MAX_CHAT_IMAGE_BYTES / MB],
   ['platform.max_page_size', MAX_PAGE_LIMIT],
+  ['requests.cap_period_months', MAX_WINDOW_MONTHS],
 ];
 
 /**
@@ -72,6 +74,9 @@ const ELASTIC: SettingKey[] = [
   'listings.max_per_day_per_user',
   'requests.max_active_per_user',
   'requests.max_per_day_per_user',
+  // Ships at 1 per month as a product rule, not a security bound: staff may
+  // raise it, lower it or switch it off (0) as demand settles.
+  'requests.max_per_period_per_user',
   // How far back popular terms are counted: a product choice either way, and
   // the nightly purge keeps the widest window's data so it stays reversible.
   'platform.popular_search_window_days',

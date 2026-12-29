@@ -28,6 +28,7 @@ import {
   describeWithDatabase,
   testDatabaseFor,
 } from '../common/testing/test-database';
+import { withinLastMonths } from '../common/within-last';
 
 /**
  * The pickup reminder claim and the pending-confirmations list against a
@@ -231,6 +232,44 @@ describeWithDatabase(
         await tx.release();
       }
     };
+
+    describe('the requests-per-period window', () => {
+      /** Backdates a request's creation by `days` on the database clock. */
+      const createdDaysAgo = async (id: string, days: number) => {
+        await ds.query(
+          `UPDATE item_requests
+            SET created_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - make_interval(days => $1)
+          WHERE id = $2`,
+          [days, id],
+        );
+      };
+
+      const madeWithin = (months: number) =>
+        ds.getRepository(ItemRequestEntity).count({
+          where: {
+            requester_id: finder.id,
+            created_at: withinLastMonths(months),
+          },
+        });
+
+      it('counts requests inside the last N months, cancelled ones included, and none older', async () => {
+        // Cancelled, so the one-open-request-per-item rule cannot interfere,
+        // and because a cancelled request still counts towards the cap.
+        const ages = [10, 40, 70, 400];
+        for (const [index, days] of ages.entries()) {
+          const id = await seed(index, {
+            status: RequestStatus.CANCELLED,
+            markedBy: null,
+          });
+          await createdDaysAgo(id, days);
+        }
+
+        expect(await madeWithin(1)).toBe(1);
+        expect(await madeWithin(2)).toBe(2);
+        expect(await madeWithin(3)).toBe(3);
+        expect(await madeWithin(12)).toBe(3);
+      });
+    });
 
     describe('sendPickupConfirmationReminders', () => {
       it('claims a confirmation marked longer ago than the interval and stamps it', async () => {

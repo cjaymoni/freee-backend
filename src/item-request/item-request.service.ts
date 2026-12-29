@@ -39,7 +39,7 @@ import { ChatService } from '../chat/chat.service';
 import { SystemEvent } from '../chat/entities/message.entity';
 import { BlockedUser } from '../moderation/entities/blocked-user.entity';
 import { LockNamespace, lockUser } from '../common/advisory-lock';
-import { withinLast } from '../common/within-last';
+import { withinLast, withinLastMonths } from '../common/within-last';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { closeActiveRequests } from './close-active-requests';
 import { ChatRealtimeService } from '../chat/chat-realtime.service';
@@ -138,7 +138,8 @@ export class ItemRequestService {
   ): Promise<void> {
     const maxActive = this.settings.get('requests.max_active_per_user');
     const maxPerDay = this.settings.get('requests.max_per_day_per_user');
-    if (maxActive === 0 && maxPerDay === 0) return;
+    const maxPerPeriod = this.settings.get('requests.max_per_period_per_user');
+    if (maxActive === 0 && maxPerDay === 0 && maxPerPeriod === 0) return;
 
     await lockUser(manager, LockNamespace.REQUEST_CAP, requesterId);
 
@@ -163,6 +164,22 @@ export class ItemRequestService {
       if (made >= maxPerDay) {
         throw new BadRequestException(
           `You can make ${maxPerDay} ${maxPerDay === 1 ? 'request' : 'requests'} a day. Try again tomorrow.`,
+        );
+      }
+    }
+
+    if (maxPerPeriod > 0) {
+      const months = this.settings.get('requests.cap_period_months');
+      const made = await manager.count(ItemRequestEntity, {
+        where: {
+          requester_id: requesterId,
+          created_at: withinLastMonths(months),
+        },
+      });
+      if (made >= maxPerPeriod) {
+        const period = months === 1 ? 'month' : `${months} months`;
+        throw new BadRequestException(
+          `You can make ${maxPerPeriod} ${maxPerPeriod === 1 ? 'request' : 'requests'} every ${period}. Try again later.`,
         );
       }
     }

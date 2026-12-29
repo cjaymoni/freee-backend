@@ -14,3 +14,30 @@ export type Interval = '60 seconds' | '1 hour' | '1 day';
  */
 export const withinLast = (interval: Interval) =>
   Raw((column) => `${column} > CURRENT_TIMESTAMP - INTERVAL '${interval}'`);
+
+/** The longest window, in months, that withinLastMonths accepts. */
+export const MAX_WINDOW_MONTHS = 12;
+
+/**
+ * Matches rows whose column is inside the last `months` calendar months,
+ * measured by the database clock like withinLast.
+ *
+ * The count comes from a platform setting, so it is bound as a parameter
+ * rather than spliced into the SQL, and checked here as well: a bad stored
+ * value must fail loudly, not widen or empty the window.
+ *
+ * @param months a whole number from 1 to MAX_WINDOW_MONTHS.
+ * @throws RangeError when `months` is outside that range.
+ */
+export const withinLastMonths = (months: number) => {
+  if (!Number.isInteger(months) || months < 1 || months > MAX_WINDOW_MONTHS) {
+    throw new RangeError(
+      `withinLastMonths needs a whole number of months from 1 to ${MAX_WINDOW_MONTHS}, got ${months}`,
+    );
+  }
+  return Raw(
+    (column) =>
+      `${column} > CURRENT_TIMESTAMP - make_interval(months => :windowMonths)`,
+    { windowMonths: months },
+  );
+};
