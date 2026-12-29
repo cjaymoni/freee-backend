@@ -28,6 +28,9 @@ import {
   describeWithDatabase,
   testDatabaseFor,
 } from '../common/testing/test-database';
+import { withinLastMonths } from '../common/within-last';
+import { requestsCountedTowardCaps } from './request-caps';
+import { closeActiveRequests } from './close-active-requests';
 
 /**
  * The pickup reminder claim and the pending-confirmations list against a
@@ -231,6 +234,82 @@ describeWithDatabase(
         await tx.release();
       }
     };
+
+    describe('the requests-per-period window', () => {
+      /** Backdates a request's creation by `days` on the database clock. */
+      const createdDaysAgo = async (id: string, days: number) => {
+        await ds.query(
+          `UPDATE item_requests
+            SET created_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - make_interval(days => $1)
+          WHERE id = $2`,
+          [days, id],
+        );
+      };
+
+      const madeWithin = (months: number) =>
+        ds.getRepository(ItemRequestEntity).count({
+          where: {
+            requester_id: finder.id,
+            created_at: withinLastMonths(months),
+          },
+        });
+
+      it('counts requests inside the last N months, cancelled ones included, and none older', async () => {
+        // Cancelled, so the one-open-request-per-item rule cannot interfere,
+        // and because a cancelled request still counts towards the cap.
+        const ages = [10, 40, 70, 400];
+        for (const [index, days] of ages.entries()) {
+          const id = await seed(index, {
+            status: RequestStatus.CANCELLED,
+            markedBy: null,
+          });
+          await createdDaysAgo(id, days);
+        }
+
+        expect(await madeWithin(1)).toBe(1);
+        expect(await madeWithin(2)).toBe(2);
+        expect(await madeWithin(3)).toBe(3);
+        expect(await madeWithin(12)).toBe(3);
+      });
+
+      it('counts only requests the requester is responsible for', async () => {
+        const setCancelledBy = (id: string, userId: string) =>
+          ds.query(
+            `UPDATE item_requests SET cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2`,
+            [userId, id],
+          );
+
+        // Counted: live, collected, and cancelled by the requester.
+        await seed(0, { status: RequestStatus.PENDING, markedBy: null });
+        await seed(1, { status: RequestStatus.COMPLETED, markedBy: null });
+        await setCancelledBy(
+          await seed(2, { status: RequestStatus.CANCELLED, markedBy: null }),
+          finder.id,
+        );
+        // Not counted: declined by the owner, closed because the item went
+        // to someone else, and expired.
+        await setCancelledBy(
+          await seed(3, { status: RequestStatus.CANCELLED, markedBy: null }),
+          owner.id,
+        );
+        await seed(4, { status: RequestStatus.PENDING, markedBy: null });
+        await ds.transaction((manager) =>
+          closeActiveRequests(
+            manager,
+            { itemIds: [items[4].id] },
+            owner.id,
+            'Item was picked up by another requester',
+          ),
+        );
+        await seed(5, { status: RequestStatus.EXPIRED, markedBy: null });
+
+        const counted = await ds.getRepository(ItemRequestEntity).count({
+          where: requestsCountedTowardCaps(finder.id, withinLastMonths(1)),
+        });
+
+        expect(counted).toBe(3);
+      });
+    });
 
     describe('sendPickupConfirmationReminders', () => {
       it('claims a confirmation marked longer ago than the interval and stamps it', async () => {

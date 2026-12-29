@@ -26,6 +26,10 @@ export enum RequestStatus {
 @Index(['owner_id'])
 @Index(['status'])
 @Index(['created_at'])
+// Serves the per-requester time-window caps (src/item-request/request-caps).
+// Named, and created by AddItemRequestsRequesterCreatedIndex, so synchronize
+// and the migration agree on it.
+@Index('IDX_item_requests_requester_created', ['requester_id', 'created_at'])
 // One active request per requester per item. Declared here as well as in the
 // migration so that `synchronize` in development does not drop it.
 @Index('UQ_ITEM_REQUESTS_ACTIVE_PER_REQUESTER', ['item_id', 'requester_id'], {
