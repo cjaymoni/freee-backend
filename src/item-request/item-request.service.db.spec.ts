@@ -29,6 +29,8 @@ import {
   testDatabaseFor,
 } from '../common/testing/test-database';
 import { withinLastMonths } from '../common/within-last';
+import { requestsCountedTowardCaps } from './request-caps';
+import { closeActiveRequests } from './close-active-requests';
 
 /**
  * The pickup reminder claim and the pending-confirmations list against a
@@ -268,6 +270,44 @@ describeWithDatabase(
         expect(await madeWithin(2)).toBe(2);
         expect(await madeWithin(3)).toBe(3);
         expect(await madeWithin(12)).toBe(3);
+      });
+
+      it('counts only requests the requester is responsible for', async () => {
+        const setCancelledBy = (id: string, userId: string) =>
+          ds.query(
+            `UPDATE item_requests SET cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2`,
+            [userId, id],
+          );
+
+        // Counted: live, collected, and cancelled by the requester.
+        await seed(0, { status: RequestStatus.PENDING, markedBy: null });
+        await seed(1, { status: RequestStatus.COMPLETED, markedBy: null });
+        await setCancelledBy(
+          await seed(2, { status: RequestStatus.CANCELLED, markedBy: null }),
+          finder.id,
+        );
+        // Not counted: declined by the owner, closed because the item went
+        // to someone else, and expired.
+        await setCancelledBy(
+          await seed(3, { status: RequestStatus.CANCELLED, markedBy: null }),
+          owner.id,
+        );
+        await seed(4, { status: RequestStatus.PENDING, markedBy: null });
+        await ds.transaction((manager) =>
+          closeActiveRequests(
+            manager,
+            { itemIds: [items[4].id] },
+            owner.id,
+            'Item was picked up by another requester',
+          ),
+        );
+        await seed(5, { status: RequestStatus.EXPIRED, markedBy: null });
+
+        const counted = await ds.getRepository(ItemRequestEntity).count({
+          where: requestsCountedTowardCaps(finder.id, withinLastMonths(1)),
+        });
+
+        expect(counted).toBe(3);
       });
     });
 

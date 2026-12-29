@@ -42,6 +42,12 @@ import { LockNamespace, lockUser } from '../common/advisory-lock';
 import { withinLast, withinLastMonths } from '../common/within-last';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { closeActiveRequests } from './close-active-requests';
+import {
+  addCalendarMonths,
+  firstDayAllowedAgain,
+  formatDay,
+  requestsCountedTowardCaps,
+} from './request-caps';
 import { ChatRealtimeService } from '../chat/chat-realtime.service';
 import { ChatEvents } from '../chat/chat.constants';
 import { NotificationService } from '../notification/notification.service';
@@ -159,7 +165,7 @@ export class ItemRequestService {
 
     if (maxPerDay > 0) {
       const made = await manager.count(ItemRequestEntity, {
-        where: { requester_id: requesterId, created_at: withinLast('1 day') },
+        where: requestsCountedTowardCaps(requesterId, withinLast('1 day')),
       });
       if (made >= maxPerDay) {
         throw new BadRequestException(
@@ -169,20 +175,55 @@ export class ItemRequestService {
     }
 
     if (maxPerPeriod > 0) {
-      const months = this.settings.get('requests.cap_period_months');
-      const made = await manager.count(ItemRequestEntity, {
-        where: {
-          requester_id: requesterId,
-          created_at: withinLastMonths(months),
-        },
-      });
-      if (made >= maxPerPeriod) {
-        const period = months === 1 ? 'month' : `${months} months`;
-        throw new BadRequestException(
-          `You can make ${maxPerPeriod} ${maxPerPeriod === 1 ? 'request' : 'requests'} every ${period}. Try again later.`,
-        );
-      }
+      await this.assertWithinPeriodCap(manager, requesterId, maxPerPeriod);
     }
+  }
+
+  /**
+   * Refuses a request once the requester has made `maxPerPeriod` counted
+   * requests (see requestsCountedTowardCaps) in the rolling period staff set,
+   * and tells them the day they may ask again. Called under the requester's
+   * cap lock by assertWithinRequestLimits.
+   *
+   * @throws BadRequestException naming the cap and the day it frees up.
+   */
+  private async assertWithinPeriodCap(
+    manager: EntityManager,
+    requesterId: string,
+    maxPerPeriod: number,
+  ): Promise<void> {
+    const months = this.settings.get('requests.cap_period_months');
+    const counted = requestsCountedTowardCaps(
+      requesterId,
+      withinLastMonths(months),
+    );
+    const made = await manager.count(ItemRequestEntity, { where: counted });
+    if (made < maxPerPeriod) return;
+
+    // A slot frees when enough of the oldest counted requests leave the
+    // window to bring the count under the cap. That is usually the oldest
+    // one, but more than that if staff lowered the cap since.
+    const [blocking] = await manager.find(ItemRequestEntity, {
+      where: counted,
+      select: { id: true, created_at: true },
+      order: { created_at: 'ASC' },
+      skip: made - maxPerPeriod,
+      take: 1,
+    });
+    const period = months === 1 ? 'month' : `${months} months`;
+    const cap = `You can make ${maxPerPeriod} ${maxPerPeriod === 1 ? 'request' : 'requests'} every ${period}.`;
+    // Under the cap lock the counted rows cannot change, so a missing row
+    // means one was deleted outright; refuse without a date rather than
+    // guess one.
+    if (!blocking) {
+      throw new BadRequestException(`${cap} Try again later.`);
+    }
+    const day = firstDayAllowedAgain(
+      addCalendarMonths(blocking.created_at, months),
+    );
+    throw new BadRequestException(
+      `${cap} You can ask again on ${formatDay(day)}.`,
+    );
   }
 
   /**
