@@ -693,9 +693,12 @@ describe('ItemRequestService', () => {
       const [[, { where }]] = manager.count.mock.calls as unknown as [
         [unknown, { where: Record<string, unknown> }],
       ];
-      // One plain clause, no status filter: anti-spam counts every ask.
-      expect(Array.isArray(where)).toBe(false);
-      expect(Object.keys(where).sort()).toEqual(['created_at', 'requester_id']);
+      // Anti-spam counts every ask, however it ended: nothing filters on
+      // status or on who cancelled. The database spec proves a declined
+      // request counts.
+      expect(where).toMatchObject({ requester_id: 'requester' });
+      expect(where).not.toHaveProperty('status');
+      expect(where).not.toHaveProperty('cancelled_by');
     });
 
     it('refuses a request at the per-period cap and says when to ask again', async () => {

@@ -191,7 +191,7 @@ export const SETTINGS = {
     type: 'number',
     label: 'Requests per period',
     description:
-      'How many items one user may ask for in the rolling period set below, cancelled ones included. Set it to 0 to remove the limit.',
+      'How many items one user may ask for in the rolling period set below. Requests they cancel themselves count; ones an owner declines, that go to someone else or that expire do not. Set it to 0 to remove the limit.',
     default: 1,
     min: 0,
     max: 500,

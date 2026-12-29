@@ -24,6 +24,10 @@ import { ChatRealtimeService } from '../chat/chat-realtime.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { stubPlatformSettings } from '../platform-settings/testing/stub-platform-settings';
+import type {
+  SettingKey,
+  SettingValues,
+} from '../platform-settings/settings.registry';
 import {
   describeWithDatabase,
   testDatabaseFor,
@@ -45,6 +49,11 @@ import { closeActiveRequests } from './close-active-requests';
  */
 const REMINDER_MINUTES = 60;
 
+/** Settings every test starts from; a test may change caps on top. */
+const BASE_SETTINGS: Partial<SettingValues> = {
+  'requests.pickup_reminder_minutes': REMINDER_MINUTES,
+};
+
 /** How long a test waits for a blocked statement to show up as blocked. */
 const LOCK_WAIT_TIMEOUT_MS = 5000;
 
@@ -59,6 +68,11 @@ describeWithDatabase(
       emitToUser: jest.fn(),
       emitToUsers: jest.fn(),
       foregroundSessions: jest.fn().mockReturnValue([]),
+    };
+    let settings = stubPlatformSettings(BASE_SETTINGS);
+    /** The caps the service sees from now until the next test. */
+    const useSettings = (overrides: Partial<SettingValues>) => {
+      settings = stubPlatformSettings({ ...BASE_SETTINGS, ...overrides });
     };
     let owner: UserEntity;
     let finder: UserEntity;
@@ -84,9 +98,12 @@ describeWithDatabase(
           })),
           {
             provide: PlatformSettingsService,
-            useValue: stubPlatformSettings({
-              'requests.pickup_reminder_minutes': REMINDER_MINUTES,
-            }),
+            // Reads through to whatever useSettings last set, so a test can
+            // change a cap without rebuilding the module.
+            useValue: {
+              get: <K extends SettingKey>(key: K) => settings.get(key),
+              all: () => settings.all(),
+            },
           },
           {
             provide: ChatService,
@@ -148,6 +165,7 @@ describeWithDatabase(
 
     beforeEach(async () => {
       jest.clearAllMocks();
+      settings = stubPlatformSettings(BASE_SETTINGS);
       await ds.query('DELETE FROM item_requests');
     });
 
@@ -240,6 +258,18 @@ describeWithDatabase(
       }
     };
 
+    /** Has the finder ask for items[5], made available just for the call. */
+    const requestSpareItem = async () => {
+      const spare = items[5];
+      const itemRepo = ds.getRepository(ItemEntity);
+      await itemRepo.update(spare.id, { status: ItemStatus.AVAILABLE });
+      try {
+        return await service.createRequest(finder.id, { item_id: spare.id });
+      } finally {
+        await itemRepo.update(spare.id, { status: ItemStatus.RESERVED });
+      }
+    };
+
     describe('the requests-per-period window', () => {
       /** Backdates a request's creation by `days` on the database clock. */
       const createdDaysAgo = async (id: string, days: number) => {
@@ -259,9 +289,10 @@ describeWithDatabase(
           },
         });
 
-      it('counts requests inside the last N months, cancelled ones included, and none older', async () => {
-        // Cancelled, so the one-open-request-per-item rule cannot interfere,
-        // and because a cancelled request still counts towards the cap.
+      it('matches requests inside the last N months and none older', async () => {
+        // The window alone, not which requests count towards a cap. The rows
+        // are cancelled only so the one-open-request-per-item rule cannot
+        // interfere.
         const ages = [10, 40, 70, 400];
         for (const [index, days] of ages.entries()) {
           const id = await seed(index, {
@@ -327,12 +358,13 @@ describeWithDatabase(
         'leavesWindowAt matches the Postgres window for %s',
         async (_, createdAt, months) => {
           const leaves = leavesWindowAt(new Date(`${createdAt}Z`), months);
-          // The withinLastMonths predicate, with "now" fixed instead of
-          // CURRENT_TIMESTAMP.
+          // The withinLastMonths predicate with "now" fixed. Like
+          // CURRENT_TIMESTAMP it is a timestamptz, so the comparison goes
+          // through the session zone exactly as the shipped query does.
           const insideAt = async (now: Date) => {
             const [{ inside }] = await ds.query<{ inside: boolean }[]>(
-              `SELECT $1::timestamp > $2::timestamp - make_interval(months => $3) AS inside`,
-              [createdAt, now.toISOString().replace('Z', ''), months],
+              `SELECT $1::timestamp > $2::timestamptz - make_interval(months => $3) AS inside`,
+              [createdAt, now.toISOString(), months],
             );
             return inside;
           };
@@ -342,39 +374,67 @@ describeWithDatabase(
         },
       );
 
-      it('refuses a request and dates it by the newest request still over the cap', async () => {
-        // The service here runs with the shipped cap of one a month, below
-        // the three this requester made: it must wait on the newest of them.
-        const ages = [5, 10, 20];
+      /** Seeds completed requests made `ages` days ago; returns their ids. */
+      const madeDaysAgo = async (ages: number[]): Promise<string[]> => {
+        const ids: string[] = [];
         for (const [index, days] of ages.entries()) {
           const id = await seed(index, {
             status: RequestStatus.COMPLETED,
             markedBy: null,
           });
           await createdDaysAgo(id, days);
+          ids.push(id);
         }
-        const newest = await ds.getRepository(ItemRequestEntity).findOneOrFail({
-          where: { requester_id: finder.id },
-          order: { created_at: 'DESC' },
-        });
-        const wanted = items[5];
-        await ds
-          .getRepository(ItemEntity)
-          .update(wanted.id, { status: ItemStatus.AVAILABLE });
+        return ids;
+      };
 
-        try {
-          await expect(
-            service.createRequest(finder.id, { item_id: wanted.id }),
-          ).rejects.toThrow(
-            `You can make 1 request every month. You can ask again on ${formatDay(
-              firstDayAllowedAgain(leavesWindowAt(newest.created_at, 1)),
-            )}.`,
-          );
-        } finally {
-          await ds
-            .getRepository(ItemEntity)
-            .update(wanted.id, { status: ItemStatus.RESERVED });
-        }
+      /** The message a period-cap refusal gives when `id` is the blocker. */
+      const refusalWaitingOn = async (id: string, cap: number) => {
+        const { created_at } = await ds
+          .getRepository(ItemRequestEntity)
+          .findOneByOrFail({ id });
+        const day = firstDayAllowedAgain(leavesWindowAt(created_at, 1));
+        return `You can make ${cap} ${cap === 1 ? 'request' : 'requests'} every month. You can ask again on ${formatDay(day)}.`;
+      };
+
+      it('refuses a request and dates it by the newest request at the shipped cap', async () => {
+        // The shipped cap is one a month, below the three made: the request
+        // waits on the newest of them.
+        const [newest] = await madeDaysAgo([5, 10, 20]);
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          await refusalWaitingOn(newest, 1),
+        );
+      });
+
+      it('waits on the cap-th newest request when staff lowered the cap below what was made', async () => {
+        useSettings({ 'requests.max_per_period_per_user': 2 });
+        const [, secondNewest] = await madeDaysAgo([5, 10, 20]);
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          await refusalWaitingOn(secondNewest, 2),
+        );
+      });
+    });
+
+    describe('the daily cap', () => {
+      it('counts a request the owner declined today', async () => {
+        useSettings({
+          'requests.max_per_day_per_user': 1,
+          'requests.max_per_period_per_user': 0,
+        });
+        const declined = await seed(0, {
+          status: RequestStatus.CANCELLED,
+          markedBy: null,
+        });
+        await ds.query(
+          `UPDATE item_requests SET cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2`,
+          [owner.id, declined],
+        );
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          'You can make 1 request a day',
+        );
       });
     });
 
