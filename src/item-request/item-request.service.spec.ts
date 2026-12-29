@@ -610,9 +610,10 @@ describe('ItemRequestService', () => {
     /**
      * Wires the service to a transaction manager that answers the cap
      * queries. `open` is how many requests the requester already has, and
-     * `oldest`, when given, is the request the period cap is waiting on.
+     * `blocking`, when given, is the request the period cap is waiting on -
+     * its absence means the requester is under that cap.
      */
-    const setup = (open: number, oldest?: { created_at: Date }) => {
+    const setup = (open: number, blocking?: { created_at: Date }) => {
       const manager = {
         findOne: jest.fn((entity: unknown) =>
           Promise.resolve(
@@ -629,7 +630,7 @@ describe('ItemRequestService', () => {
         ),
         exists: jest.fn().mockResolvedValue(false),
         count: jest.fn().mockResolvedValue(open),
-        find: jest.fn().mockResolvedValue(oldest ? [oldest] : []),
+        find: jest.fn().mockResolvedValue(blocking ? [blocking] : []),
         create: jest.fn((_: unknown, row: object) => ({ ...row })),
         save: jest.fn((row: object) => Promise.resolve({ ...row, id: 'r-1' })),
         query: jest.fn().mockResolvedValue([]),
@@ -679,6 +680,24 @@ describe('ItemRequestService', () => {
       ).rejects.toThrow('You can make 5 requests a day');
     });
 
+    it('counts every request made toward the daily cap, declined ones included', async () => {
+      await build({
+        'requests.max_per_day_per_user': 5,
+        'requests.max_per_period_per_user': 0,
+      });
+      const manager = setup(4);
+
+      await service.createRequest('requester', { item_id: 'item-1' });
+
+      expect(manager.count).toHaveBeenCalledTimes(1);
+      const [[, { where }]] = manager.count.mock.calls as unknown as [
+        [unknown, { where: Record<string, unknown> }],
+      ];
+      // One plain clause, no status filter: anti-spam counts every ask.
+      expect(Array.isArray(where)).toBe(false);
+      expect(Object.keys(where).sort()).toEqual(['created_at', 'requester_id']);
+    });
+
     it('refuses a request at the per-period cap and says when to ask again', async () => {
       await build({
         'requests.max_per_period_per_user': 4,
@@ -695,7 +714,7 @@ describe('ItemRequestService', () => {
       );
     });
 
-    it('counts over the configured period, and only requests the requester is responsible for', async () => {
+    it('reads the cap-th newest counted request over the configured period', async () => {
       await build({
         'requests.max_per_period_per_user': 4,
         'requests.cap_period_months': 2,
@@ -704,60 +723,54 @@ describe('ItemRequestService', () => {
 
       await service.createRequest('requester', { item_id: 'item-1' });
 
-      // Only the period cap is on, so its count is the only one made.
-      expect(manager.count).toHaveBeenCalledTimes(1);
-      const [[, { where }]] = manager.count.mock.calls as unknown as [
-        [unknown, { where: Record<string, unknown>[] }],
+      // Only the period cap is on, and it needs no separate count.
+      expect(manager.count).not.toHaveBeenCalled();
+      expect(manager.find).toHaveBeenCalledTimes(1);
+      const [[, query]] = manager.find.mock.calls as unknown as [
+        [
+          unknown,
+          {
+            where: Record<string, unknown>[];
+            skip: number;
+            take: number;
+            order: Record<string, string>;
+          },
+        ],
       ];
       expect(
-        where.map(
+        query.where.map(
           (clause) =>
             (clause.created_at as FindOperator<Date>).objectLiteralParameters,
         ),
       ).toEqual([{ windowMonths: 2 }, { windowMonths: 2 }]);
-      expect(where[1]).toMatchObject({
+      expect(query.where[1]).toMatchObject({
         status: RequestStatus.CANCELLED,
         cancelled_by: 'requester',
       });
+      expect(query).toMatchObject({
+        order: { created_at: 'DESC' },
+        skip: 3,
+        take: 1,
+      });
     });
 
-    it('waits on the right request when staff lowered the cap below what was made', async () => {
-      await build({
-        'requests.max_per_period_per_user': 2,
-        'requests.cap_period_months': 1,
-      });
-      const manager = setup(5, {
-        created_at: new Date('2026-12-01T00:00:00.000Z'),
-      });
-
-      await expect(
-        service.createRequest('requester', { item_id: 'item-1' }),
-      ).rejects.toThrow('You can ask again on 1 Jan 2027.');
-      expect(manager.find).toHaveBeenCalledWith(
-        ItemRequestEntity,
-        expect.objectContaining({
-          order: { created_at: 'ASC' },
-          skip: 3,
-          take: 1,
-        }),
-      );
-    });
-
-    it('refuses without a date if the blocking request has vanished', async () => {
+    it('gives the day after a clamped month end, when the request truly leaves the window', async () => {
       await build({
         'requests.max_per_period_per_user': 1,
         'requests.cap_period_months': 1,
       });
-      setup(1);
+      // 31 Jan + 1 month clamps to 28 Feb, but the request stays inside a
+      // one-month window until 1 Mar 00:00.
+      setup(1, { created_at: new Date('2027-01-31T00:00:00.000Z') });
 
       await expect(
         service.createRequest('requester', { item_id: 'item-1' }),
-      ).rejects.toThrow('You can make 1 request every month. Try again later.');
+      ).rejects.toThrow('You can ask again on 1 Mar 2027.');
     });
 
     it('ships allowing one request a month', async () => {
       await build();
-      setup(1);
+      setup(1, { created_at: new Date('2026-12-20T09:00:00.000Z') });
 
       await expect(
         service.createRequest('requester', { item_id: 'item-1' }),
@@ -778,11 +791,13 @@ describe('ItemRequestService', () => {
         'requests.max_per_period_per_user': 1,
         'requests.cap_period_months': 1,
       });
-      setup(1);
+      setup(1, { created_at: new Date('2026-12-20T09:00:00.000Z') });
 
       await expect(
         service.createRequest('requester', { item_id: 'item-1' }),
-      ).rejects.toThrow('You can make 1 request every month');
+      ).rejects.toThrow(
+        'You can make 1 request every month. You can ask again on 21 Jan 2027.',
+      );
     });
 
     it('allows one more while the requester is under the per-period cap', async () => {

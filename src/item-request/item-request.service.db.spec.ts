@@ -29,7 +29,12 @@ import {
   testDatabaseFor,
 } from '../common/testing/test-database';
 import { withinLastMonths } from '../common/within-last';
-import { requestsCountedTowardCaps } from './request-caps';
+import {
+  firstDayAllowedAgain,
+  formatDay,
+  leavesWindowAt,
+  requestsCountedTowardPeriodCap,
+} from './request-caps';
 import { closeActiveRequests } from './close-active-requests';
 
 /**
@@ -304,10 +309,72 @@ describeWithDatabase(
         await seed(5, { status: RequestStatus.EXPIRED, markedBy: null });
 
         const counted = await ds.getRepository(ItemRequestEntity).count({
-          where: requestsCountedTowardCaps(finder.id, withinLastMonths(1)),
+          where: requestsCountedTowardPeriodCap(finder.id, withinLastMonths(1)),
         });
 
         expect(counted).toBe(3);
+      });
+
+      it.each([
+        ['no clamping', '2026-11-15T10:30:00.000', 2],
+        ['clamped, at exact midnight', '2027-01-31T00:00:00.000', 1],
+        ['clamped, mid-day', '2027-01-29T13:45:00.000', 1],
+        ['clamped across a year end', '2026-08-31T08:00:00.000', 6],
+        ['leap day plus a year', '2028-02-29T10:00:00.000', 12],
+        ['leap day plus a month', '2028-02-29T10:00:00.000', 1],
+        ['end of March', '2027-03-31T23:59:59.999', 1],
+      ])(
+        'leavesWindowAt matches the Postgres window for %s',
+        async (_, createdAt, months) => {
+          const leaves = leavesWindowAt(new Date(`${createdAt}Z`), months);
+          // The withinLastMonths predicate, with "now" fixed instead of
+          // CURRENT_TIMESTAMP.
+          const insideAt = async (now: Date) => {
+            const [{ inside }] = await ds.query<{ inside: boolean }[]>(
+              `SELECT $1::timestamp > $2::timestamp - make_interval(months => $3) AS inside`,
+              [createdAt, now.toISOString().replace('Z', ''), months],
+            );
+            return inside;
+          };
+
+          expect(await insideAt(new Date(leaves.getTime() - 1))).toBe(true);
+          expect(await insideAt(leaves)).toBe(false);
+        },
+      );
+
+      it('refuses a request and dates it by the newest request still over the cap', async () => {
+        // The service here runs with the shipped cap of one a month, below
+        // the three this requester made: it must wait on the newest of them.
+        const ages = [5, 10, 20];
+        for (const [index, days] of ages.entries()) {
+          const id = await seed(index, {
+            status: RequestStatus.COMPLETED,
+            markedBy: null,
+          });
+          await createdDaysAgo(id, days);
+        }
+        const newest = await ds.getRepository(ItemRequestEntity).findOneOrFail({
+          where: { requester_id: finder.id },
+          order: { created_at: 'DESC' },
+        });
+        const wanted = items[5];
+        await ds
+          .getRepository(ItemEntity)
+          .update(wanted.id, { status: ItemStatus.AVAILABLE });
+
+        try {
+          await expect(
+            service.createRequest(finder.id, { item_id: wanted.id }),
+          ).rejects.toThrow(
+            `You can make 1 request every month. You can ask again on ${formatDay(
+              firstDayAllowedAgain(leavesWindowAt(newest.created_at, 1)),
+            )}.`,
+          );
+        } finally {
+          await ds
+            .getRepository(ItemEntity)
+            .update(wanted.id, { status: ItemStatus.RESERVED });
+        }
       });
     });
 

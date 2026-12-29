@@ -4,16 +4,17 @@ import {
   addCalendarMonths,
   firstDayAllowedAgain,
   formatDay,
-  requestsCountedTowardCaps,
+  leavesWindowAt,
+  requestsCountedTowardPeriodCap,
 } from './request-caps';
 
 const utc = (iso: string) => new Date(`${iso}Z`);
 
-describe('requestsCountedTowardCaps', () => {
+describe('requestsCountedTowardPeriodCap', () => {
   it('counts live and completed requests, and cancellations by the requester only', () => {
     const window = Raw(() => 'true') as FindOperator<Date>;
 
-    expect(requestsCountedTowardCaps('u-1', window)).toEqual([
+    expect(requestsCountedTowardPeriodCap('u-1', window)).toEqual([
       {
         requester_id: 'u-1',
         created_at: window,
@@ -65,6 +66,35 @@ describe('addCalendarMonths', () => {
     const start = utc('2026-11-15T10:30:00');
     addCalendarMonths(start, 3);
     expect(start).toEqual(utc('2026-11-15T10:30:00'));
+  });
+});
+
+describe('leavesWindowAt', () => {
+  it('is the same time of day N months on when no clamping happens', () => {
+    expect(leavesWindowAt(utc('2026-11-15T10:30:00'), 2)).toEqual(
+      utc('2027-01-15T10:30:00'),
+    );
+  });
+
+  it('is the start of the next day when adding the months clamps the day', () => {
+    expect(leavesWindowAt(utc('2027-01-31T00:00:00'), 1)).toEqual(
+      utc('2027-03-01T00:00:00'),
+    );
+    expect(leavesWindowAt(utc('2027-01-29T13:45:00'), 1)).toEqual(
+      utc('2027-03-01T00:00:00'),
+    );
+    expect(leavesWindowAt(utc('2026-08-31T08:00:00'), 6)).toEqual(
+      utc('2027-03-01T00:00:00'),
+    );
+    expect(leavesWindowAt(utc('2028-02-29T10:00:00'), 12)).toEqual(
+      utc('2029-03-01T00:00:00'),
+    );
+  });
+
+  it('does not treat a leap-year 29 Feb + 1 month as clamped', () => {
+    expect(leavesWindowAt(utc('2028-02-29T10:00:00'), 1)).toEqual(
+      utc('2028-03-29T10:00:00'),
+    );
   });
 });
 
