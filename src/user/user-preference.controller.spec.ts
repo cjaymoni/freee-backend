@@ -42,7 +42,12 @@ describe('UserPreferenceController body validation', () => {
       }),
     );
     app.useGlobalFilters(new ApiExceptionFilter());
-    await app.init();
+    // Listen once, on a free local port. Handed a server that is not
+    // listening, supertest starts it on a new port for every request and
+    // closes it afterwards. That churn is the likely cause of one of these
+    // requests failing, once, under a busy parallel run; it could not be
+    // reproduced, so this removes the churn rather than a proven fault.
+    await app.listen(0, '127.0.0.1');
   });
 
   afterEach(() => jest.clearAllMocks());
