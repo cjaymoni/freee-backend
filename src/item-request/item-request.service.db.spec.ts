@@ -266,7 +266,12 @@ describeWithDatabase(
       try {
         return await service.createRequest(finder.id, { item_id: spare.id });
       } finally {
-        await itemRepo.update(spare.id, { status: ItemStatus.RESERVED });
+        // requester_ids too: if a test expecting a refusal fails, the request
+        // went through and added the finder, which would leak into the next.
+        await itemRepo.update(spare.id, {
+          status: ItemStatus.RESERVED,
+          requester_ids: [],
+        });
       }
     };
 
@@ -388,13 +393,19 @@ describeWithDatabase(
         return ids;
       };
 
-      /** The message a period-cap refusal gives when `id` is the blocker. */
-      const refusalWaitingOn = async (id: string, cap: number) => {
+      /**
+       * The message a period-cap refusal gives when `id` is the blocker,
+       * under the cap and period the service currently sees.
+       */
+      const refusalWaitingOn = async (id: string) => {
+        const cap = settings.get('requests.max_per_period_per_user');
+        const months = settings.get('requests.cap_period_months');
         const { created_at } = await ds
           .getRepository(ItemRequestEntity)
           .findOneByOrFail({ id });
-        const day = firstDayAllowedAgain(leavesWindowAt(created_at, 1));
-        return `You can make ${cap} ${cap === 1 ? 'request' : 'requests'} every month. You can ask again on ${formatDay(day)}.`;
+        const day = firstDayAllowedAgain(leavesWindowAt(created_at, months));
+        const period = months === 1 ? 'month' : `${months} months`;
+        return `You can make ${cap} ${cap === 1 ? 'request' : 'requests'} every ${period}. You can ask again on ${formatDay(day)}.`;
       };
 
       it('refuses a request and dates it by the newest request at the shipped cap', async () => {
@@ -403,7 +414,7 @@ describeWithDatabase(
         const [newest] = await madeDaysAgo([5, 10, 20]);
 
         await expect(requestSpareItem()).rejects.toThrow(
-          await refusalWaitingOn(newest, 1),
+          await refusalWaitingOn(newest),
         );
       });
 
@@ -412,8 +423,26 @@ describeWithDatabase(
         const [, secondNewest] = await madeDaysAgo([5, 10, 20]);
 
         await expect(requestSpareItem()).rejects.toThrow(
-          await refusalWaitingOn(secondNewest, 2),
+          await refusalWaitingOn(secondNewest),
         );
+      });
+
+      it('counts over a longer period when staff set one', async () => {
+        // 40 days ago is outside a one-month window but inside two months.
+        useSettings({ 'requests.cap_period_months': 2 });
+        const [old] = await madeDaysAgo([40]);
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          await refusalWaitingOn(old),
+        );
+      });
+
+      it('lets the same request through once the period is back to one month', async () => {
+        await madeDaysAgo([40]);
+
+        await expect(requestSpareItem()).resolves.toMatchObject({
+          state: true,
+        });
       });
     });
 

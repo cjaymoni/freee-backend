@@ -179,7 +179,7 @@ export const SETTINGS = {
     type: 'number',
     label: 'New requests per day',
     description:
-      'How many items one user may ask for in a rolling 24 hours, cancelled ones included. Off until you set it.',
+      'How many items one user may ask for in a rolling 24 hours, counting every request however it ended, declined and cancelled ones included. Off until you set it.',
     default: 0,
     min: 0,
     max: 500,
