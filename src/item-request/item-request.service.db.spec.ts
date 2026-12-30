@@ -24,12 +24,21 @@ import { ChatRealtimeService } from '../chat/chat-realtime.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { stubPlatformSettings } from '../platform-settings/testing/stub-platform-settings';
+import type {
+  SettingKey,
+  SettingValues,
+} from '../platform-settings/settings.registry';
 import {
   describeWithDatabase,
   testDatabaseFor,
 } from '../common/testing/test-database';
 import { withinLastMonths } from '../common/within-last';
-import { requestsCountedTowardCaps } from './request-caps';
+import {
+  firstDayAllowedAgain,
+  formatDay,
+  leavesWindowAt,
+  requestsCountedTowardPeriodCap,
+} from './request-caps';
 import { closeActiveRequests } from './close-active-requests';
 
 /**
@@ -39,6 +48,11 @@ import { closeActiveRequests } from './close-active-requests';
  * actual rows. See common/testing/test-database for how to run it.
  */
 const REMINDER_MINUTES = 60;
+
+/** Settings every test starts from; a test may change caps on top. */
+const BASE_SETTINGS: Partial<SettingValues> = {
+  'requests.pickup_reminder_minutes': REMINDER_MINUTES,
+};
 
 /** How long a test waits for a blocked statement to show up as blocked. */
 const LOCK_WAIT_TIMEOUT_MS = 5000;
@@ -54,6 +68,11 @@ describeWithDatabase(
       emitToUser: jest.fn(),
       emitToUsers: jest.fn(),
       foregroundSessions: jest.fn().mockReturnValue([]),
+    };
+    let settings = stubPlatformSettings(BASE_SETTINGS);
+    /** The caps the service sees from now until the next test. */
+    const useSettings = (overrides: Partial<SettingValues>) => {
+      settings = stubPlatformSettings({ ...BASE_SETTINGS, ...overrides });
     };
     let owner: UserEntity;
     let finder: UserEntity;
@@ -79,9 +98,12 @@ describeWithDatabase(
           })),
           {
             provide: PlatformSettingsService,
-            useValue: stubPlatformSettings({
-              'requests.pickup_reminder_minutes': REMINDER_MINUTES,
-            }),
+            // Reads through to whatever useSettings last set, so a test can
+            // change a cap without rebuilding the module.
+            useValue: {
+              get: <K extends SettingKey>(key: K) => settings.get(key),
+              all: () => settings.all(),
+            },
           },
           {
             provide: ChatService,
@@ -143,6 +165,7 @@ describeWithDatabase(
 
     beforeEach(async () => {
       jest.clearAllMocks();
+      settings = stubPlatformSettings(BASE_SETTINGS);
       await ds.query('DELETE FROM item_requests');
     });
 
@@ -235,6 +258,23 @@ describeWithDatabase(
       }
     };
 
+    /** Has the finder ask for items[5], made available just for the call. */
+    const requestSpareItem = async () => {
+      const spare = items[5];
+      const itemRepo = ds.getRepository(ItemEntity);
+      await itemRepo.update(spare.id, { status: ItemStatus.AVAILABLE });
+      try {
+        return await service.createRequest(finder.id, { item_id: spare.id });
+      } finally {
+        // requester_ids too: if a test expecting a refusal fails, the request
+        // went through and added the finder, which would leak into the next.
+        await itemRepo.update(spare.id, {
+          status: ItemStatus.RESERVED,
+          requester_ids: [],
+        });
+      }
+    };
+
     describe('the requests-per-period window', () => {
       /** Backdates a request's creation by `days` on the database clock. */
       const createdDaysAgo = async (id: string, days: number) => {
@@ -254,9 +294,10 @@ describeWithDatabase(
           },
         });
 
-      it('counts requests inside the last N months, cancelled ones included, and none older', async () => {
-        // Cancelled, so the one-open-request-per-item rule cannot interfere,
-        // and because a cancelled request still counts towards the cap.
+      it('matches requests inside the last N months and none older', async () => {
+        // The window alone, not which requests count towards a cap. The rows
+        // are cancelled only so the one-open-request-per-item rule cannot
+        // interfere.
         const ages = [10, 40, 70, 400];
         for (const [index, days] of ages.entries()) {
           const id = await seed(index, {
@@ -304,10 +345,125 @@ describeWithDatabase(
         await seed(5, { status: RequestStatus.EXPIRED, markedBy: null });
 
         const counted = await ds.getRepository(ItemRequestEntity).count({
-          where: requestsCountedTowardCaps(finder.id, withinLastMonths(1)),
+          where: requestsCountedTowardPeriodCap(finder.id, withinLastMonths(1)),
         });
 
         expect(counted).toBe(3);
+      });
+
+      it.each([
+        ['no clamping', '2026-11-15T10:30:00.000', 2],
+        ['clamped, at exact midnight', '2027-01-31T00:00:00.000', 1],
+        ['clamped, mid-day', '2027-01-29T13:45:00.000', 1],
+        ['clamped across a year end', '2026-08-31T08:00:00.000', 6],
+        ['leap day plus a year', '2028-02-29T10:00:00.000', 12],
+        ['leap day plus a month', '2028-02-29T10:00:00.000', 1],
+        ['end of March', '2027-03-31T23:59:59.999', 1],
+      ])(
+        'leavesWindowAt matches the Postgres window for %s',
+        async (_, createdAt, months) => {
+          const leaves = leavesWindowAt(new Date(`${createdAt}Z`), months);
+          // The withinLastMonths predicate with "now" fixed. Like
+          // CURRENT_TIMESTAMP it is a timestamptz, so the comparison goes
+          // through the session zone exactly as the shipped query does.
+          const insideAt = async (now: Date) => {
+            const [{ inside }] = await ds.query<{ inside: boolean }[]>(
+              `SELECT $1::timestamp > $2::timestamptz - make_interval(months => $3) AS inside`,
+              [createdAt, now.toISOString(), months],
+            );
+            return inside;
+          };
+
+          expect(await insideAt(new Date(leaves.getTime() - 1))).toBe(true);
+          expect(await insideAt(leaves)).toBe(false);
+        },
+      );
+
+      /** Seeds completed requests made `ages` days ago; returns their ids. */
+      const madeDaysAgo = async (ages: number[]): Promise<string[]> => {
+        const ids: string[] = [];
+        for (const [index, days] of ages.entries()) {
+          const id = await seed(index, {
+            status: RequestStatus.COMPLETED,
+            markedBy: null,
+          });
+          await createdDaysAgo(id, days);
+          ids.push(id);
+        }
+        return ids;
+      };
+
+      /**
+       * The message a period-cap refusal gives when `id` is the blocker,
+       * under the cap and period the service currently sees.
+       */
+      const refusalWaitingOn = async (id: string) => {
+        const cap = settings.get('requests.max_per_period_per_user');
+        const months = settings.get('requests.cap_period_months');
+        const { created_at } = await ds
+          .getRepository(ItemRequestEntity)
+          .findOneByOrFail({ id });
+        const day = firstDayAllowedAgain(leavesWindowAt(created_at, months));
+        const period = months === 1 ? 'month' : `${months} months`;
+        return `You can make ${cap} ${cap === 1 ? 'request' : 'requests'} every ${period}. You can ask again on ${formatDay(day)}.`;
+      };
+
+      it('refuses a request and dates it by the newest request at the shipped cap', async () => {
+        // The shipped cap is one a month, below the three made: the request
+        // waits on the newest of them.
+        const [newest] = await madeDaysAgo([5, 10, 20]);
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          await refusalWaitingOn(newest),
+        );
+      });
+
+      it('waits on the cap-th newest request when staff lowered the cap below what was made', async () => {
+        useSettings({ 'requests.max_per_period_per_user': 2 });
+        const [, secondNewest] = await madeDaysAgo([5, 10, 20]);
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          await refusalWaitingOn(secondNewest),
+        );
+      });
+
+      it('counts over a longer period when staff set one', async () => {
+        // 40 days ago is outside a one-month window but inside two months.
+        useSettings({ 'requests.cap_period_months': 2 });
+        const [old] = await madeDaysAgo([40]);
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          await refusalWaitingOn(old),
+        );
+      });
+
+      it('lets the same request through once the period is back to one month', async () => {
+        await madeDaysAgo([40]);
+
+        await expect(requestSpareItem()).resolves.toMatchObject({
+          state: true,
+        });
+      });
+    });
+
+    describe('the daily cap', () => {
+      it('counts a request the owner declined today', async () => {
+        useSettings({
+          'requests.max_per_day_per_user': 1,
+          'requests.max_per_period_per_user': 0,
+        });
+        const declined = await seed(0, {
+          status: RequestStatus.CANCELLED,
+          markedBy: null,
+        });
+        await ds.query(
+          `UPDATE item_requests SET cancelled_by = $1, cancelled_at = CURRENT_TIMESTAMP WHERE id = $2`,
+          [owner.id, declined],
+        );
+
+        await expect(requestSpareItem()).rejects.toThrow(
+          'You can make 1 request a day',
+        );
       });
     });
 

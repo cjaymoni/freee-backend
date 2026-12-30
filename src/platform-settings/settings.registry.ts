@@ -179,7 +179,7 @@ export const SETTINGS = {
     type: 'number',
     label: 'New requests per day',
     description:
-      'How many items one user may ask for in a rolling 24 hours, cancelled ones included. Off until you set it.',
+      'How many items one user may ask for in a rolling 24 hours, counting every request however it ended, declined and cancelled ones included. Off until you set it.',
     default: 0,
     min: 0,
     max: 500,
@@ -191,7 +191,7 @@ export const SETTINGS = {
     type: 'number',
     label: 'Requests per period',
     description:
-      'How many items one user may ask for in the rolling period set below, cancelled ones included. Set it to 0 to remove the limit.',
+      'How many items one user may ask for in the rolling period set below. Requests they cancel themselves count; ones an owner declines, that go to someone else or that expire do not. Set it to 0 to remove the limit.',
     default: 1,
     min: 0,
     max: 500,

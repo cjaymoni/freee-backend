@@ -43,10 +43,10 @@ import { withinLast, withinLastMonths } from '../common/within-last';
 import { PlatformSettingsService } from '../platform-settings/platform-settings.service';
 import { closeActiveRequests } from './close-active-requests';
 import {
-  addCalendarMonths,
   firstDayAllowedAgain,
   formatDay,
-  requestsCountedTowardCaps,
+  leavesWindowAt,
+  requestsCountedTowardPeriodCap,
 } from './request-caps';
 import { ChatRealtimeService } from '../chat/chat-realtime.service';
 import { ChatEvents } from '../chat/chat.constants';
@@ -163,9 +163,13 @@ export class ItemRequestService {
       }
     }
 
+    // The daily cap is anti-spam: it limits how many owners one user can
+    // ask in a day, so every request made counts, however it ended. The
+    // period cap is a fairness rule and counts only what the user spent;
+    // see requestsCountedTowardPeriodCap.
     if (maxPerDay > 0) {
       const made = await manager.count(ItemRequestEntity, {
-        where: requestsCountedTowardCaps(requesterId, withinLast('1 day')),
+        where: { requester_id: requesterId, created_at: withinLast('1 day') },
       });
       if (made >= maxPerDay) {
         throw new BadRequestException(
@@ -181,9 +185,12 @@ export class ItemRequestService {
 
   /**
    * Refuses a request once the requester has made `maxPerPeriod` counted
-   * requests (see requestsCountedTowardCaps) in the rolling period staff set,
-   * and tells them the day they may ask again. Called under the requester's
-   * cap lock by assertWithinRequestLimits.
+   * requests (see requestsCountedTowardPeriodCap) in the rolling period staff
+   * set, and tells them the day they may ask again. Called by
+   * assertWithinRequestLimits under the requester's cap lock, which stops two
+   * of their requests being created at once; it does not stop an owner
+   * declining or a close-out cancelling one meanwhile, so everything is read
+   * in the one query below.
    *
    * @throws BadRequestException naming the cap and the day it frees up.
    */
@@ -193,36 +200,29 @@ export class ItemRequestService {
     maxPerPeriod: number,
   ): Promise<void> {
     const months = this.settings.get('requests.cap_period_months');
-    const counted = requestsCountedTowardCaps(
-      requesterId,
-      withinLastMonths(months),
-    );
-    const made = await manager.count(ItemRequestEntity, { where: counted });
-    if (made < maxPerPeriod) return;
 
-    // A slot frees when enough of the oldest counted requests leave the
-    // window to bring the count under the cap. That is usually the oldest
-    // one, but more than that if staff lowered the cap since.
+    // The requester is at the cap exactly when a maxPerPeriod-th newest
+    // counted request exists in the window. It is also the one a new request
+    // waits on: once it leaves the window, fewer than maxPerPeriod remain,
+    // however far staff have lowered the cap below what was already made.
     const [blocking] = await manager.find(ItemRequestEntity, {
-      where: counted,
+      where: requestsCountedTowardPeriodCap(
+        requesterId,
+        withinLastMonths(months),
+      ),
       select: { id: true, created_at: true },
-      order: { created_at: 'ASC' },
-      skip: made - maxPerPeriod,
+      order: { created_at: 'DESC', id: 'DESC' },
+      skip: maxPerPeriod - 1,
       take: 1,
     });
+    if (!blocking) return;
+
     const period = months === 1 ? 'month' : `${months} months`;
-    const cap = `You can make ${maxPerPeriod} ${maxPerPeriod === 1 ? 'request' : 'requests'} every ${period}.`;
-    // Under the cap lock the counted rows cannot change, so a missing row
-    // means one was deleted outright; refuse without a date rather than
-    // guess one.
-    if (!blocking) {
-      throw new BadRequestException(`${cap} Try again later.`);
-    }
     const day = firstDayAllowedAgain(
-      addCalendarMonths(blocking.created_at, months),
+      leavesWindowAt(blocking.created_at, months),
     );
     throw new BadRequestException(
-      `${cap} You can ask again on ${formatDay(day)}.`,
+      `You can make ${maxPerPeriod} ${maxPerPeriod === 1 ? 'request' : 'requests'} every ${period}. You can ask again on ${formatDay(day)}.`,
     );
   }
 
