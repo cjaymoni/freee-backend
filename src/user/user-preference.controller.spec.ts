@@ -42,11 +42,10 @@ describe('UserPreferenceController body validation', () => {
       }),
     );
     app.useGlobalFilters(new ApiExceptionFilter());
-    // Listen once, on a free local port. Handed a server that is not
-    // listening, supertest starts it on a new port for every request and
-    // closes it afterwards. That churn is the likely cause of one of these
-    // requests failing, once, under a busy parallel run; it could not be
-    // reproduced, so this removes the churn rather than a proven fault.
+    // Listen once, on a free local port. Given a server that is not
+    // listening, supertest binds a new port for every request and closes it
+    // afterwards. One request here failed once under a busy parallel run and
+    // never again; that churn is one plausible cause, not a proven one.
     await app.listen(0, '127.0.0.1');
   });
 
